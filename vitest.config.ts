@@ -20,7 +20,7 @@ export default defineConfig({
   test: {
     projects: [
       // Opt-in: the same API and storage tests against a real S3-compatible
-      // server. `pnpm test:s3` starts MinIO and sets KIWI_S3_ENDPOINT.
+      // server. `pnpm test:s3` starts one (Versity Gateway) and sets KIWI_S3_*.
       ...(process.env.KIWI_S3_ENDPOINT
         ? [
             {
@@ -32,8 +32,8 @@ export default defineConfig({
                   S3_ENDPOINT: process.env.KIWI_S3_ENDPOINT,
                   S3_BUCKET: process.env.KIWI_S3_BUCKET ?? "kiwi-test",
                   S3_REGION: "us-east-1",
-                  S3_ACCESS_KEY_ID: process.env.KIWI_S3_ACCESS_KEY_ID ?? "minioadmin",
-                  S3_SECRET_ACCESS_KEY: process.env.KIWI_S3_SECRET_ACCESS_KEY ?? "minioadmin",
+                  S3_ACCESS_KEY_ID: process.env.KIWI_S3_ACCESS_KEY_ID ?? "kiwitest",
+                  S3_SECRET_ACCESS_KEY: process.env.KIWI_S3_SECRET_ACCESS_KEY ?? "kiwitestsecret",
                 }),
               ],
               test: { name: "s3", include: ["test/api.test.ts", "test/storage.test.ts", "test/streaming.test.ts"] },
@@ -57,8 +57,8 @@ export default defineConfig({
                       },
                     },
                     STORAGE_ROUTES: regions.STORAGE_ROUTES,
-                    S3_ID_ACCESS_KEY_ID: process.env.KIWI_S3_ACCESS_KEY_ID ?? "minioadmin",
-                    S3_ID_SECRET_ACCESS_KEY: process.env.KIWI_S3_SECRET_ACCESS_KEY ?? "minioadmin",
+                    S3_ID_ACCESS_KEY_ID: process.env.KIWI_S3_ACCESS_KEY_ID ?? "kiwitest",
+                    S3_ID_SECRET_ACCESS_KEY: process.env.KIWI_S3_SECRET_ACCESS_KEY ?? "kiwitestsecret",
                   },
                   ["BUCKET"],
                 ),
