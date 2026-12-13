@@ -144,6 +144,12 @@ A `GET` of such a version streams back the same way, with its
   still buffered as before.
 - **Not cached.** Streamed values are never held in the Durable Object's
   memory, so every read of one goes to storage.
+- **S3 backends take at most 100 MiB per object.** Cloudflare caps the body
+  of a request sent from a Durable Object at 100 MiB. With encryption the
+  stored object is slightly larger than the value, so the largest value is
+  104,831,972 bytes. Kiwi checks this before reading the upload and answers
+  `413` with the limit. R2 is written through its binding, which has no
+  such cap.
 - **Streaming errors can't change the status code.** A `GET` that fails
   partway, for example on a tampered encrypted chunk, has already sent
   `200`. The connection is cut, and the client sees a short read rather
