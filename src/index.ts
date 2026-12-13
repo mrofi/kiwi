@@ -1,5 +1,6 @@
 import { type KiwiEnv, settings } from "./config";
-import type { EntryMeta, KeyObject } from "./key-object";
+import type { EntryMeta, KeyObject, RekeyResult } from "./key-object";
+import { encryptionOn, keyring } from "./envelope";
 import { blobStore, profileLocationHint, profileNames, routeFor } from "./storage";
 import { validateKey } from "./validate";
 
@@ -28,11 +29,15 @@ function entryHeaders(e: EntryMeta): Headers {
  */
 function authorize(req: Request, env: KiwiEnv): "ok" | "denied" | "unconfigured" {
   if (!env.AUTH_TOKEN) return env.ALLOW_ANONYMOUS?.trim().toLowerCase() === "true" ? "ok" : "unconfigured";
-  const got = req.headers.get("Authorization") ?? "";
+  return bearerIs(req, env.AUTH_TOKEN) ? "ok" : "denied";
+}
+
+/** Constant-time check of the Authorization header against a token. */
+function bearerIs(req: Request, token: string): boolean {
   const enc = new TextEncoder();
-  const a = enc.encode(got);
-  const b = enc.encode(`Bearer ${env.AUTH_TOKEN}`);
-  return a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b) ? "ok" : "denied";
+  const a = enc.encode(req.headers.get("Authorization") ?? "");
+  const b = enc.encode(`Bearer ${token}`);
+  return a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b);
 }
 
 /** Strips the quotes and weak prefix from an If-Match value; we accept the bare version id too. */
@@ -160,6 +165,49 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
 }
 
 /** GET /kv?prefix=&cursor=&limit= — live keys, sorted, one storage list call per page. */
+/**
+ * POST /admin/rekey?mode=rewrap|reencrypt&profile=default&cursor=…&limit=20
+ *
+ * Re-keys one page of the keys that have versions in a profile's bucket,
+ * and returns totals with the cursor for the next page (null when done).
+ * scripts/rekey.mjs walks every page of every profile.
+ */
+async function handleRekey(req: Request, env: KiwiEnv, url: URL): Promise<Response> {
+  if (req.method !== "POST") return text(405, "method not allowed", { Allow: "POST" });
+  const mode = url.searchParams.get("mode");
+  if (mode !== "rewrap" && mode !== "reencrypt") return text(400, "mode must be rewrap or reencrypt");
+  if (!encryptionOn(env)) return text(409, "ENCRYPTION_KEY is not set: there is nothing to re-key with");
+  const profile = url.searchParams.get("profile") ?? "default";
+  if (!profileNames(env).includes(profile)) return text(400, `unknown profile: ${profile}`);
+  const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 20, 1), 100);
+  const cursor = url.searchParams.get("cursor") || undefined;
+
+  const page = await blobStore(env, profile).listVersionKeys(cursor, limit);
+  const totals: RekeyResult = { versions: 0, rewrapped: 0, reencrypted: 0, skipped: 0, needsReencrypt: 0 };
+  const errors: Array<{ key: string; error: string }> = [];
+  const queue = [...page.keys];
+  // A few keys at a time: each key's object works through its own versions.
+  await Promise.all(
+    Array.from({ length: 4 }, async () => {
+      for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
+        try {
+          const stub = env.KEYS.getByName(key) as DurableObjectStub<KeyObject>;
+          const r = await stub.rekey(key, mode);
+          totals.versions += r.versions;
+          totals.rewrapped += r.rewrapped;
+          totals.reencrypted += r.reencrypted;
+          totals.skipped += r.skipped;
+          totals.needsReencrypt += r.needsReencrypt;
+        } catch (err) {
+          console.error(`kiwi: rekey ${mode} failed for a key:`, err);
+          errors.push({ key, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+    }),
+  );
+  return Response.json({ mode, profile, keys: page.keys.length, ...totals, errors, cursor: page.cursor });
+}
+
 async function handleList(env: KiwiEnv, url: URL): Promise<Response> {
   const prefix = url.searchParams.get("prefix") ?? "";
   const cursor = url.searchParams.get("cursor") ?? undefined;
@@ -189,11 +237,22 @@ export default {
         try {
           // Every region must be reachable: a key homed in one that isn't would fail.
           await Promise.all(profileNames(env).map((p) => blobStore(env, p).ping()));
+          await keyring(env); // a malformed ENCRYPTION_KEY(S_PREVIOUS) would fail every encrypted write
           return new Response(null, { status: 200 });
         } catch (err) {
           console.error("kiwi: readyz check failed:", err); // details stay in the log, not the response
           return text(503, "not ready");
         }
+      }
+
+      if (path === "/admin/rekey") {
+        // Its own token: data clients can't start a re-encryption, and
+        // ALLOW_ANONYMOUS never opens it.
+        if (!env.ADMIN_TOKEN) return text(503, "admin endpoints are off: set the ADMIN_TOKEN secret");
+        if (!bearerIs(req, env.ADMIN_TOKEN)) {
+          return text(401, "unauthorized", { "WWW-Authenticate": 'Bearer realm="kiwi"' });
+        }
+        return await handleRekey(req, env, url);
       }
 
       if (path === "/kv" || path === "/kv/" || path.startsWith("/kv/")) {

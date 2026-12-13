@@ -1,4 +1,4 @@
-import type { BlobStore, Marker, MarkerPage } from "./types";
+import { type BlobStore, type Marker, type MarkerPage, VERSION_PREFIX } from "./types";
 
 const MARKER_PREFIX = "kv/";
 
@@ -44,6 +44,14 @@ export class R2BlobStore implements BlobStore {
 
   async deleteMarker(key: string) {
     await this.bucket.delete(MARKER_PREFIX + key);
+  }
+
+  async listVersionKeys(cursor: string | undefined, limit: number) {
+    const page = await this.bucket.list({ prefix: VERSION_PREFIX, delimiter: "/", cursor, limit });
+    return {
+      keys: page.delimitedPrefixes.map((p) => p.slice(VERSION_PREFIX.length, -1)),
+      cursor: page.truncated ? page.cursor : null,
+    };
   }
 
   async listMarkers(prefix: string, cursor: string | undefined, limit: number): Promise<MarkerPage> {

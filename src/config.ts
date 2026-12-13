@@ -20,6 +20,18 @@ export type KiwiEnv = Omit<Env, "BUCKET"> & {
   ALLOW_ANONYMOUS?: string;
   /** Base64 32-byte key; set enables AES-256-GCM at-rest encryption. */
   ENCRYPTION_KEY?: string;
+  /**
+   * Optional secret: earlier master keys, base64, separated by commas or
+   * spaces. Kept only while a rotation's rewrap is running, so versions
+   * whose data keys they wrapped stay readable.
+   */
+  ENCRYPTION_KEYS_PREVIOUS?: string;
+  /**
+   * Optional secret: bearer token for /admin endpoints (rekey). Separate
+   * from AUTH_TOKEN, so data clients can't start a re-encryption. Without
+   * it, /admin is off.
+   */
+  ADMIN_TOKEN?: string;
   /** Optional var; see LOCATION_HINTS. Location hint of the default profile. */
   LOCATION_HINT?: string;
   /** JSON (object or string): named storage profiles; see storage/index.ts. */

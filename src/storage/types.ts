@@ -44,11 +44,25 @@ export interface BlobStore {
   /** Live keys starting with prefix, sorted, at most limit (≤1000) per page. */
   listMarkers(prefix: string, cursor: string | undefined, limit: number): Promise<MarkerPage>;
 
+  /**
+   * Keys that have version blobs here, sorted, one page at a time. Covers
+   * deleted keys still in retention, which have no listing marker.
+   */
+  listVersionKeys(cursor: string | undefined, limit: number): Promise<{ keys: string[]; cursor: string | null }>;
+
   /** Throws when the backend cannot be reached or refuses our credentials. */
   ping(): Promise<void>;
 }
 
-export const versionPath = (key: string, versionId: string) => `ver/${key}/${versionId}`;
+export const VERSION_PREFIX = "ver/";
+
+/**
+ * Where a version's bytes live. Re-encryption writes a new object and bumps
+ * the generation, so a row never points at bytes it can't decrypt, even if
+ * the re-encryption stops halfway.
+ */
+export const versionPath = (key: string, versionId: string, gen = 0) =>
+  `${VERSION_PREFIX}${key}/${versionId}${gen > 0 ? `.g${gen}` : ""}`;
 
 /** Version ids start with 12 hex digits of epoch milliseconds (see ids.ts). */
 export const versionTime = (versionId: string) => parseInt(versionId.slice(0, 12), 16) || 0;

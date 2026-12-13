@@ -28,7 +28,15 @@ const CREATE_V1 = `
 export type Migration = (sql: SqlStorage) => void;
 
 /** MIGRATIONS[i] upgrades a table from schema version i + 1 to i + 2. Append only. */
-export const MIGRATIONS: readonly Migration[] = [];
+export const MIGRATIONS: readonly Migration[] = [
+  // v2, envelope encryption. dek: the version's data key, wrapped by the
+  // master key (NULL for plain and legacy values). blob_gen: bumped each time
+  // the bytes are re-encrypted to a new object (see versionPath).
+  (sql) => {
+    sql.exec("ALTER TABLE versions ADD COLUMN dek BLOB");
+    sql.exec("ALTER TABLE versions ADD COLUMN blob_gen INTEGER NOT NULL DEFAULT 0");
+  },
+];
 
 /** Where a table's schema version is kept. A table without one is at version 1. */
 const VERSION_KEY = "schema";

@@ -10,7 +10,8 @@
     "types": "wrangler types",
     "typecheck": "tsc --noEmit && tsc --noEmit -p test",
     "test": "vitest run",
-    "test:s3": "bash scripts/test-s3.sh"
+    "test:s3": "bash scripts/test-s3.sh",
+    "rekey": "node scripts/rekey.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.11.3",

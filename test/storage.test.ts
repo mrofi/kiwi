@@ -20,7 +20,13 @@ async function rowsWritten(key: string, fn: (inst: KeyObject) => Promise<unknown
         const c = (exec as any)(...args);
         const rows = c.toArray();
         w += c.rowsWritten;
-        return { toArray: () => rows };
+        return {
+          toArray: () => rows,
+          one: () => {
+            if (rows.length !== 1) throw new Error(`expected one row, got ${rows.length}`);
+            return rows[0];
+          },
+        };
       },
     };
     try {
@@ -42,8 +48,9 @@ const ageDelete = (key: string, days: number) =>
 describe("sqlite cost", () => {
   it("a write is one row, a write that prunes is two", async () => {
     const key = fresh();
-    // The key's first write also creates its table: a one-time cost.
-    expect(await rowsWritten(key, (o) => o.put(key, bytes("1")))).toBeLessThanOrEqual(3);
+    // The key's first write also creates its table and records its schema
+    // version: a one-time cost.
+    expect(await rowsWritten(key, (o) => o.put(key, bytes("1")))).toBeLessThanOrEqual(4);
     expect(await rowsWritten(key, (o) => o.put(key, bytes("2")))).toBe(1);
     expect(await rowsWritten(key, (o) => o.put(key, bytes("3")))).toBe(1);
     // MAX_VERSIONS is 3 in tests: the 4th write also deletes the oldest.
@@ -160,5 +167,27 @@ describe("housekeeping after the reply", () => {
       open();
       await restore();
     }
+  });
+});
+
+describe("listing keys that have versions (for rekey)", () => {
+  it("pages through every key once, including deleted ones and odd names", async () => {
+    const { blobStore } = await import("../src/storage");
+    const base = fresh();
+    const keys = [`${base}.a b+c`, `${base}.x&y<z>`, `${base}.ünï`, `${base}.deleted`];
+    for (const k of keys) await stubFor(k).put(k, bytes("v"));
+    await stubFor(keys[3]).delete(keys[3]); // no marker now, but its versions remain
+
+    const store = blobStore(env as any);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await store.listVersionKeys(cursor, 2);
+      expect(page.keys.length).toBeLessThanOrEqual(2);
+      seen.push(...page.keys);
+      cursor = page.cursor ?? undefined;
+    } while (cursor);
+    expect(new Set(seen).size).toBe(seen.length); // each key once, though some have several versions
+    for (const k of keys) expect(seen).toContain(k);
   });
 });

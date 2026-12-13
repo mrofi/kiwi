@@ -9,8 +9,7 @@ either R2 or any S3-compatible service. There are no servers, peers or cluster.
 Kiwi is the Cloudflare-native sibling of
 [`kv-store`](https://github.com/mrofi/kv-store) (Go, S3-backed). It speaks
 the same HTTP API with the same headers and JSON field names, so a client
-can switch between them. It also stores encrypted values in the same
-AES-256-GCM layout.
+can switch between them.
 
 > [!NOTE]
 > **Status: early.** CI runs the test suite in Cloudflare's local runtime
@@ -76,11 +75,11 @@ Every request for a key is routed to that key's Durable Object, so:
   and back, without being held in memory. The Worker spends almost no CPU
   on them, and they can go up to 100 MB by default, past the 32 MiB limit
   of Workers RPC. See [Large values](#large-values).
-- **Optional encryption at rest** (`ENCRYPTION_KEY`). Values up to
-  `STREAM_THRESHOLD` are encrypted with AES-256-GCM, stored as `nonce‖ciphertext‖tag`. This is
-  byte-compatible with the Go `EncryptedS3Store`. Streamed values use a
-  chunked AES-256-GCM format, so they can be encrypted without being
-  buffered.
+- **Optional envelope encryption at rest** (`ENCRYPTION_KEY`). Each
+  version is encrypted with its own random data key, and that key is kept,
+  encrypted by your master key, in Cloudflare rather than in the bucket.
+  The master key can be rotated without rewriting data. See
+  [Encryption](#encryption).
 - **Bearer auth, required by default** (`AUTH_TOKEN`). Workers URLs are
   public, so without a token `/kv` answers `503` until you set
   `AUTH_TOKEN` (or explicitly opt out with `ALLOW_ANONYMOUS=true`). The
@@ -126,7 +125,9 @@ curl -H "$AUTH"        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 | `LOCATION_HINT` | var | *(empty)* | Region where a key's Durable Object is created on first use: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. Empty means near the first request. Unknown values are logged and ignored |
 | `AUTH_TOKEN` | secret | *(unset)* | Bearer token required on `/kv` routes. If unset, `/kv` answers `503` |
 | `ALLOW_ANONYMOUS` | var | `false` | `true` serves `/kv` without a token when `AUTH_TOKEN` is unset. Only for private networks or throwaway use |
-| `ENCRYPTION_KEY` | secret | *(unset)* | Base64-encoded 32-byte key (`openssl rand -base64 32`) |
+| `ENCRYPTION_KEY` | secret | *(unset)* | Master key: base64-encoded 32 bytes (`openssl rand -base64 32`). Turns on encryption for new writes |
+| `ENCRYPTION_KEYS_PREVIOUS` | secret | *(unset)* | Earlier master keys, comma-separated, kept only during a [rotation](#rotating-the-master-key) |
+| `ADMIN_TOKEN` | secret | *(unset)* | Bearer token for `/admin/rekey`. Separate from `AUTH_TOKEN`, so data clients can't start a re-encryption. Without it, admin endpoints are off |
 
 ## Large values
 
@@ -178,11 +179,103 @@ objectKey = HKDF-SHA256(ENCRYPTION_KEY, salt, "kiwi stream v1")
 - **The header can't be changed.** It is authenticated with every chunk.
 - **Overhead is about 0.02%:** 28 bytes plus 16 bytes per 64 KiB. The
   stored size is known in advance, which streaming to S3 and R2 needs.
-- **Each version records its format.** Its row says `plain`, `gcm` or
-  `gcm-stream`, so reads never guess.
-- **Not readable by the Go kv-store.** Values written by the buffered
-  path keep the Go-compatible format; the Go version has no reader for
-  the chunked one.
+- **Each version records its format.** Its row says `plain`, `env-gcm` or
+  `env-stream` (or, for values written before envelope encryption, `gcm`
+  or `gcm-stream`), so reads never guess.
+
+## Encryption
+
+With `ENCRYPTION_KEY` set, Kiwi uses envelope encryption
+(`src/envelope.ts`):
+
+```
+data key  = 32 random bytes, new for every version
+value     = AES-256-GCM(data key)   single-shot up to STREAM_THRESHOLD, chunked above
+wrapped   = masterKeyId(8) ‖ nonce(12) ‖ AES-256-GCM(master key, data key,
+                                                     aad = "kiwi dek v1" ‖ [key, versionId])
+```
+
+The value goes to the bucket. The wrapped data key (68 bytes) goes in the
+key's Durable Object, in Cloudflare.
+
+- **The bucket alone is useless, even with the master key.** Reading a
+  value takes the master key, the bucket and the Durable Object's storage.
+  With S3 storage those sit with two different companies.
+- **Rotation doesn't rewrite data.** Changing the master key only
+  re-encrypts the data keys: 68 bytes per version, in SQLite.
+- **A wrapped data key can't be moved.** It is bound to its key name and
+  version id, so swapping rows fails to decrypt.
+- **Each wrapped key names its master key** by an 8-byte fingerprint
+  (the first bytes of a SHA-256 hash of it), so several master keys can be
+  configured during a rotation and errors say which one is missing.
+- **Not readable by the Go kv-store.** Earlier Kiwi versions encrypted
+  small values directly with the master key in the Go layout. Those are
+  still read, and `reencrypt` converts them.
+
+### What a leaked key exposes
+
+| Leaked | Readable by an attacker |
+|---|---|
+| Master key only | Nothing |
+| Bucket only | Nothing |
+| Master key and bucket | Nothing: the data keys aren't in the bucket |
+| Master key, bucket and the Durable Object storage (your Cloudflare account) | Everything, until you rotate |
+
+This holds for versions written with envelope encryption. Older versions
+need `reencrypt` first (step 2 below reports them): ones encrypted directly
+with the master key are readable with the master key and the bucket, and
+ones stored unencrypted are readable from the bucket alone.
+
+**Turn off object versioning on S3 buckets**, or expire noncurrent versions
+quickly. Otherwise a "deleted" object stays in the bucket as an old version,
+and `reencrypt`'s deletion of old copies doesn't remove anything. R2 has no
+object versioning.
+
+A key leaked from your machine or password manager is the likely case.
+Rotate and `rewrap` (below): the wrapped data keys are replaced, so the old
+master key stops being useful. If your Cloudflare account itself may have
+been read, the data keys may have been taken too: run `reencrypt`, which
+gives every version a new data key and deletes the old copies. Nothing can
+protect copies an attacker already downloaded.
+
+### Rotating the master key
+
+1. Add the old key as previous, then set the new one. Each `secret put`
+   takes effect at once, so do it in this order, so that there is no
+   moment when the old key is missing:
+   ```bash
+   npx wrangler secret put ENCRYPTION_KEYS_PREVIOUS < old-key.txt
+   openssl rand -base64 32 > new-key.txt    # back this up before going on
+   npx wrangler secret put ENCRYPTION_KEY < new-key.txt
+   ```
+   New writes use the new key. Existing versions stay readable through
+   the old one.
+2. Re-wrap every data key with the new key:
+   ```bash
+   KIWI_URL=https://… KIWI_ADMIN_TOKEN=… pnpm rekey rewrap [profile…]
+   ```
+   List every storage profile if you use more than `default`. It's safe to
+   stop and rerun. It reports any key it couldn't process, and the number
+   of versions that **need reencrypt**: plain ones, or ones written before
+   envelope encryption. Those don't have a data key to re-wrap. If there
+   are any, run `pnpm rekey reencrypt` too.
+3. Only once the run reports no errors and **0 need reencrypt**, remove the
+   old key: `npx wrangler secret delete ENCRYPTION_KEYS_PREVIOUS`, then destroy
+   every copy of it. The script exits with an error while either is
+   non-zero.
+
+For the worst case, or to convert values written before envelope
+encryption (including values stored unencrypted), run `pnpm rekey
+reencrypt` at step 2 instead.
+- **Cost:** it reads and writes every stored version, about 10–20 ms of
+  Durable Object CPU per MiB.
+- **Crash-safe:** each version is written to a new object (`…/<versionId>.g1`),
+  the row switches over in one statement, and only then are the earlier
+  copies deleted. If that deletion fails, the key is reported as an error,
+  and running `reencrypt` again finishes it. A version whose re-encrypted
+  form would exceed the backend's object limit is skipped and counted.
+- **Version ids don't change, but `X-ETag` does.** It is the backend's
+  etag for the stored bytes, which are new.
 
 ## Storage backends
 
@@ -435,7 +528,8 @@ Prices change, so check the current pages before relying on these numbers.
 pnpm install
 npx wrangler r2 bucket create kiwi
 npx wrangler secret put AUTH_TOKEN        # required: e.g. openssl rand -base64 32
-npx wrangler secret put ENCRYPTION_KEY    # optional
+npx wrangler secret put ENCRYPTION_KEY    # optional; back it up: losing it loses the data
+npx wrangler secret put ADMIN_TOKEN       # optional: enables /admin/rekey for key rotation
 pnpm run deploy
 ```
 
@@ -480,5 +574,9 @@ pnpm typecheck
   key writes nothing. The free plan's 100,000 rows written a day allows
   about 50,000 writes a day, and its 5 GB holds about 600,000 keys.
   Purging deleted keys returns their space.
-- **Changing or removing `ENCRYPTION_KEY`** makes the existing values
-  unreadable, as it does in the Go version.
+- **Changing `ENCRYPTION_KEY` without rotating** makes existing versions
+  unreadable until the old key is back, as `ENCRYPTION_KEYS_PREVIOUS` or as
+  the current key. Follow [Rotating the master key](#rotating-the-master-key).
+  Removing it altogether turns encryption off for new writes only.
+- **Losing every copy of a master key loses the data** its data keys
+  were wrapped with. Keep a backup somewhere safe.

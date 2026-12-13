@@ -6,3 +6,4 @@ dist/
 wrangler.production.jsonc
 .auth-token
 .encryption-key
+.admin-token

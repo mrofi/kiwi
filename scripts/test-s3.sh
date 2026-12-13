@@ -27,4 +27,4 @@ done
 
 KIWI_S3_ENDPOINT="http://127.0.0.1:${PORT}" KIWI_S3_BUCKET="$BUCKET" \
 KIWI_S3_ACCESS_KEY_ID="$KEY_ID" KIWI_S3_SECRET_ACCESS_KEY="$SECRET" \
-  npx vitest run --project s3 --project s3-regions "$@"
+  npx vitest run --project s3 --project s3-regions --project s3-secure "$@"

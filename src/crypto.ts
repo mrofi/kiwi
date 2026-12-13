@@ -4,18 +4,30 @@
  */
 const NONCE_SIZE = 12;
 
-let cached: { raw: string; key: Promise<CryptoKey> } | null = null;
+const keyCache = new Map<string, Promise<CryptoKey>>();
 
-export function importKey(rawBase64: string): Promise<CryptoKey> {
-  if (cached?.raw === rawBase64) return cached.key;
+/** Decodes a base64 master key, checking it is 32 bytes. */
+export function decodeKey(rawBase64: string): Uint8Array<ArrayBuffer> {
   const bytes = Uint8Array.from(atob(rawBase64.trim()), (c) => c.charCodeAt(0));
   if (bytes.byteLength !== 32) {
-    throw new Error("ENCRYPTION_KEY must decode to exactly 32 bytes (AES-256)");
+    throw new Error("encryption keys must decode to exactly 32 bytes (AES-256)");
   }
-  const key = crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
-  cached = { raw: rawBase64, key };
+  return bytes;
+}
+
+/** Imports a base64 master key for AES-GCM; cached, since a key ring holds a few. */
+export function importKey(rawBase64: string): Promise<CryptoKey> {
+  let key = keyCache.get(rawBase64);
+  if (!key) {
+    key = crypto.subtle.importKey("raw", decodeKey(rawBase64), "AES-GCM", false, ["encrypt", "decrypt"]);
+    keyCache.set(rawBase64, key);
+  }
   return key;
 }
+
+/** Imports a raw 32-byte data key. Not cached: each version has its own. */
+export const importDek = (dek: Uint8Array<ArrayBuffer>) =>
+  crypto.subtle.importKey("raw", dek, "AES-GCM", false, ["encrypt", "decrypt"]);
 
 export async function encrypt(key: CryptoKey, plaintext: ArrayBuffer): Promise<ArrayBuffer> {
   const nonce = crypto.getRandomValues(new Uint8Array(NONCE_SIZE));

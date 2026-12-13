@@ -65,6 +65,23 @@ export default defineConfig({
               ],
               test: { name: "s3-regions", include: ["test/regions.test.ts"] },
             },
+            {
+              // Envelope encryption and rekey, against the S3 server.
+              plugins: [
+                worker({
+                  AUTH_TOKEN: "test-token",
+                  ADMIN_TOKEN: "admin-token",
+                  ENCRYPTION_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+                  STORAGE_BACKEND: "s3",
+                  S3_ENDPOINT: process.env.KIWI_S3_ENDPOINT,
+                  S3_BUCKET: process.env.KIWI_S3_BUCKET ?? "kiwi-test",
+                  S3_REGION: "us-east-1",
+                  S3_ACCESS_KEY_ID: process.env.KIWI_S3_ACCESS_KEY_ID ?? "kiwitest",
+                  S3_SECRET_ACCESS_KEY: process.env.KIWI_S3_SECRET_ACCESS_KEY ?? "kiwitestsecret",
+                }),
+              ],
+              test: { name: "s3-secure", include: ["test/secure/envelope.test.ts"] },
+            },
           ]
         : []),
       {
@@ -76,6 +93,7 @@ export default defineConfig({
         plugins: [
           worker({
             AUTH_TOKEN: "test-token",
+            ADMIN_TOKEN: "admin-token",
             ENCRYPTION_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
             LOCATION_HINT: "apac",
           }),

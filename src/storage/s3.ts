@@ -1,5 +1,5 @@
 import { AwsClient } from "aws4fetch";
-import { type BlobStore, type Marker, type MarkerPage, versionTime } from "./types";
+import { type BlobStore, type Marker, type MarkerPage, VERSION_PREFIX, versionTime } from "./types";
 
 export interface S3Config {
   /** e.g. https://s3.us-east-1.amazonaws.com, https://sgp1.digitaloceanspaces.com, http://localhost:9000 */
@@ -143,15 +143,17 @@ export class S3BlobStore implements BlobStore {
     }
   }
 
-  private async list(prefix: string, cursor: string | undefined, limit: number) {
+  private async list(prefix: string, cursor: string | undefined, limit: number, delimiter?: string) {
     const query: Record<string, string> = { "list-type": "2", prefix, "max-keys": String(limit) };
     if (cursor) query["continuation-token"] = cursor;
+    if (delimiter) query.delimiter = delimiter;
     const res = await this.send("GET", "", { query });
     if (!res.ok) return this.fail("list", res);
     const xml = await res.text();
     const paths = (xml.match(/<Contents>[\s\S]*?<\/Contents>/g) ?? []).map((c) => tag(c, "Key") ?? "");
+    const prefixes = (xml.match(/<CommonPrefixes>[\s\S]*?<\/CommonPrefixes>/g) ?? []).map((c) => tag(c, "Prefix") ?? "");
     const truncated = tag(xml, "IsTruncated") === "true";
-    return { paths, next: truncated ? tag(xml, "NextContinuationToken") : null };
+    return { paths, prefixes, next: truncated ? tag(xml, "NextContinuationToken") : null };
   }
 
   /** All marker objects of one key: normally one, two for a moment while it is replaced. */
@@ -171,6 +173,11 @@ export class S3BlobStore implements BlobStore {
 
   async deleteMarker(key: string) {
     await this.deleteBlobs(await this.markersOf(key));
+  }
+
+  async listVersionKeys(cursor: string | undefined, limit: number) {
+    const { prefixes, next } = await this.list(VERSION_PREFIX, cursor, limit, "/");
+    return { keys: prefixes.map((p) => p.slice(VERSION_PREFIX.length, -1)), cursor: next };
   }
 
   async listMarkers(prefix: string, cursor: string | undefined, limit: number): Promise<MarkerPage> {

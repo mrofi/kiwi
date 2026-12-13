@@ -19,6 +19,8 @@
  * (streamCipherSize), which is what S3 and R2 need to accept a stream.
  */
 
+import { decodeKey } from "./crypto";
+
 export const STREAM_FORMAT_VERSION = 1;
 export const HEADER_SIZE = 1 + 4 + 16 + 7;
 export const TAG_SIZE = 16;
@@ -41,21 +43,31 @@ export function maxPlainForCipher(limit: number, chunkSize = DEFAULT_CHUNK_SIZE)
   return n;
 }
 
-let hkdfCache: { raw: string; key: Promise<CryptoKey> } | null = null;
+/**
+ * Key material for a stream: a base64 master key (legacy values, written
+ * before envelope encryption) or a version's raw 32-byte data key.
+ */
+export type StreamKey = string | Uint8Array<ArrayBuffer>;
 
-function masterKey(rawBase64: string): Promise<CryptoKey> {
-  if (hkdfCache?.raw === rawBase64) return hkdfCache.key;
-  const bytes = Uint8Array.from(atob(rawBase64.trim()), (c) => c.charCodeAt(0));
-  if (bytes.byteLength !== 32) throw new Error("ENCRYPTION_KEY must decode to exactly 32 bytes (AES-256)");
-  const key = crypto.subtle.importKey("raw", bytes, "HKDF", false, ["deriveKey"]);
-  hkdfCache = { raw: rawBase64, key };
+const hkdfCache = new Map<string, Promise<CryptoKey>>();
+
+function baseKey(k: StreamKey): Promise<CryptoKey> {
+  if (typeof k !== "string") {
+    if (k.byteLength !== 32) throw new Error("stream keys must be 32 bytes");
+    return crypto.subtle.importKey("raw", k, "HKDF", false, ["deriveKey"]);
+  }
+  let key = hkdfCache.get(k);
+  if (!key) {
+    key = crypto.subtle.importKey("raw", decodeKey(k), "HKDF", false, ["deriveKey"]);
+    hkdfCache.set(k, key);
+  }
   return key;
 }
 
-async function objectKey(rawBase64: string, salt: Uint8Array): Promise<CryptoKey> {
+async function objectKey(k: StreamKey, salt: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
   return crypto.subtle.deriveKey(
     { name: "HKDF", hash: "SHA-256", salt, info: INFO },
-    await masterKey(rawBase64),
+    await baseKey(k),
     { name: "AES-GCM", length: 256 },
     false,
     ["encrypt", "decrypt"],
@@ -75,7 +87,7 @@ function nonce(prefix: Uint8Array, index: number, last: boolean): Uint8Array {
  * turns out longer or shorter than `size`.
  */
 export async function encryptStream(
-  rawKey: string,
+  rawKey: StreamKey,
   size: number,
   chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<TransformStream<Uint8Array, Uint8Array>> {
@@ -136,13 +148,20 @@ export async function encryptStream(
 /**
  * Decrypts a stream written by encryptStream for a plaintext of `size` bytes.
  *
+ * `keys` may hold several candidates (legacy values were encrypted with
+ * whichever master key was current then): the first chunk is tried with
+ * each, and the one that authenticates decrypts the rest.
+ *
  * Each byte is copied at most once: a chunk that arrives whole inside one
  * input piece is decrypted straight from it, and only a chunk split across
  * pieces is assembled, in one reused buffer.
  */
-export function decryptStream(rawKey: string, size: number): TransformStream<Uint8Array, Uint8Array> {
-  let header: Uint8Array | null = null;
+export function decryptStream(keys: StreamKey | StreamKey[], size: number): TransformStream<Uint8Array, Uint8Array> {
+  const candidates = Array.isArray(keys) ? keys : [keys];
+  if (candidates.length === 0) throw new Error("no decryption key");
+  let header: Uint8Array<ArrayBuffer> | null = null;
   let key: CryptoKey | null = null;
+  let tryKeys: CryptoKey[] = [];
   let prefix: Uint8Array;
   let chunkSize = 0;
   let total = 0;
@@ -161,17 +180,32 @@ export function decryptStream(rawKey: string, size: number): TransformStream<Uin
       chunkSize = new DataView(header.buffer).getUint32(1);
       if (chunkSize < MIN_CHUNK || chunkSize > MAX_CHUNK) throw new Error("invalid stream chunk size");
       prefix = header.slice(21, 28);
-      key = await objectKey(rawKey, header.slice(5, 21));
+      const salt = header.slice(5, 21);
+      tryKeys = await Promise.all(candidates.map((k) => objectKey(k, salt)));
+      if (tryKeys.length === 1) key = tryKeys[0];
       total = chunkCount(size, chunkSize);
       pending = new Uint8Array(chunkSize + TAG_SIZE);
       return;
     }
-    const plain = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: nonce(prefix, index, index === total - 1), additionalData: header },
-      key!,
-      unit,
-    );
-    ctrl.enqueue(new Uint8Array(plain));
+    const params = { name: "AES-GCM", iv: nonce(prefix, index, index === total - 1), additionalData: header };
+    let plain: ArrayBuffer | null = null;
+    if (key) {
+      plain = await crypto.subtle.decrypt(params, key, unit);
+    } else {
+      // First chunk, several candidate keys: keep the one that authenticates.
+      let lastErr: unknown;
+      for (const k of tryKeys) {
+        try {
+          plain = await crypto.subtle.decrypt(params, k, unit);
+          key = k;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!key) throw lastErr;
+    }
+    ctrl.enqueue(new Uint8Array(plain!));
     index++;
   };
 

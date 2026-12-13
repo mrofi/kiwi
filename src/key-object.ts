@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { type KiwiEnv, settings } from "./config";
-import { decrypt, encrypt, importKey } from "./crypto";
+import { decrypt, encrypt, importDek, importKey } from "./crypto";
+import { dekAad, encryptionOn, type Keyring, keyring, newDek, unwrapDek, wrapDek, wrappedKeyId } from "./envelope";
 import { decryptStream, encryptStream, maxPlainForCipher, streamCipherSize } from "./stream-crypto";
 import { newVersionId } from "./ids";
 import { createTable, migrate } from "./schema";
@@ -22,8 +23,34 @@ export interface Entry extends EntryMeta {
   stream?: ReadableStream<Uint8Array>;
 }
 
-/** How a version's bytes are stored: plain, single-shot GCM (Go-compatible) or chunked GCM. */
-type StoredAs = "plain" | "gcm" | "gcm-stream";
+/**
+ * How a version's bytes are stored:
+ * - plain
+ * - env-gcm, env-stream: encrypted with the version's own data key (single-shot
+ *   or chunked), which is kept wrapped in the dek column. See envelope.ts.
+ * - gcm, gcm-stream: legacy, encrypted directly with a master key, as written
+ *   before envelope encryption. Still read; `rekey reencrypt` converts them.
+ */
+type StoredAs = "plain" | "env-gcm" | "env-stream" | "gcm" | "gcm-stream";
+
+/** Result of rekey() for one key. */
+export interface RekeyResult {
+  /** Stored (non-delete-marker) versions looked at. */
+  versions: number;
+  /** Data keys re-wrapped with the current master key. */
+  rewrapped: number;
+  /** Versions whose bytes were re-encrypted under a fresh data key. */
+  reencrypted: number;
+  /** Versions left alone: blob missing, or too large for the backend once encrypted. */
+  skipped: number;
+  /**
+   * rewrap only: versions it can't help, because they have no data key:
+   * plain, or encrypted directly with a master key before envelope
+   * encryption. Until `reencrypt` converts them, the old master keys must
+   * stay configured, and plain ones stay readable in the bucket.
+   */
+  needsReencrypt: number;
+}
 
 /** Field names match the Go kv-store's JSON, so clients can switch backends. */
 export interface ObjectVersion {
@@ -56,6 +83,7 @@ export type PutResult =
   | { ok: false; reason: "too-large"; limit: number };
 
 type Row = {
+  seq: number;
   version_id: string;
   etag: string;
   size: number;
@@ -64,7 +92,17 @@ type Row = {
   deleted: number;
   storage_profile: string;
   enc: StoredAs;
+  /** Wrapped data key (envelope.ts); null for plain and legacy versions. */
+  dek: ArrayBuffer | null;
+  blob_gen: number;
 };
+
+/** What a write supplies; seq and blob_gen come from the table. */
+type NewRow = Omit<Row, "seq" | "blob_gen">;
+
+/** Paths of a version's copies up to generation `gen` (re-encryption leaves at most one, but a failed delete can leave more). */
+const allGenerations = (key: string, versionId: string, gen: number) =>
+  Array.from({ length: gen + 1 }, (_, g) => versionPath(key, versionId, g));
 
 const toMeta = (r: Row): EntryMeta => ({
   versionId: r.version_id,
@@ -161,23 +199,71 @@ export class KeyObject extends DurableObject<KiwiEnv> {
   }
 
   /** Deletes blobs, each from the profile its version was written to. */
-  private async deleteVersionBlobs(key: string, rows: Array<{ version_id: string; storage_profile: string }>) {
+  private async deleteVersionBlobs(
+    key: string,
+    rows: Array<{ version_id: string; storage_profile: string; blob_gen: number }>,
+  ) {
     const byProfile = new Map<string, string[]>();
     for (const r of rows) {
       const list = byProfile.get(r.storage_profile) ?? [];
-      list.push(versionPath(key, r.version_id));
+      list.push(...allGenerations(key, r.version_id, r.blob_gen));
       byProfile.set(r.storage_profile, list);
     }
     for (const [profile, paths] of byProfile) await blobStore(this.env, profile).deleteBlobs(paths);
   }
 
-  private async cipherKey(): Promise<CryptoKey | null> {
-    return this.env.ENCRYPTION_KEY ? importKey(this.env.ENCRYPTION_KEY) : null;
+  /** The master keys; throws when a version is encrypted but none is configured. */
+  private async requireRing(): Promise<Keyring> {
+    const ring = keyring(this.env);
+    if (!ring) throw new Error("this version is encrypted but ENCRYPTION_KEY is not set");
+    return ring;
   }
 
-  private rawKey(): string {
-    if (!this.env.ENCRYPTION_KEY) throw new Error("this version is encrypted but ENCRYPTION_KEY is not set");
-    return this.env.ENCRYPTION_KEY;
+  /** A fresh data key and its wrapped form, for a new version or a re-encryption. */
+  private async sealDek(ring: Keyring, key: string, versionId: string) {
+    const dek = newDek();
+    return { dek, wrapped: await wrapDek(ring, dek, dekAad(key, versionId)) };
+  }
+
+  private async openDek(key: string, row: Row): Promise<Uint8Array<ArrayBuffer>> {
+    if (!row.dek) throw new Error("version has no data key");
+    return unwrapDek(await this.requireRing(), new Uint8Array(row.dek), dekAad(key, row.version_id));
+  }
+
+  /** Whether a version's bytes are read as a stream (true) or whole. */
+  private streamed(row: Row): boolean {
+    if (row.enc === "gcm-stream" || row.enc === "env-stream") return true;
+    if (row.enc === "plain") return row.size > settings(this.env).streamThreshold;
+    return false; // single-shot ciphertext can only be decrypted whole
+  }
+
+  /** Decrypts a stored stream (see streamed()). */
+  private async plainStream(key: string, row: Row, raw: ReadableStream<Uint8Array>): Promise<ReadableStream<Uint8Array>> {
+    if (row.enc === "env-stream") return raw.pipeThrough(decryptStream(await this.openDek(key, row), row.size));
+    if (row.enc === "gcm-stream") {
+      const ring = await this.requireRing();
+      return raw.pipeThrough(decryptStream(ring.all.map((k) => k.raw), row.size));
+    }
+    return raw;
+  }
+
+  /** Decrypts stored bytes read whole (see streamed()). */
+  private async plainValue(key: string, row: Row, stored: ArrayBuffer): Promise<ArrayBuffer> {
+    if (row.enc === "env-gcm") return decrypt(await importDek(await this.openDek(key, row)), stored);
+    if (row.enc === "gcm") {
+      // Legacy: written with whichever master key was current then.
+      const ring = await this.requireRing();
+      let lastErr: unknown;
+      for (const k of ring.all) {
+        try {
+          return await decrypt(await importKey(k.raw), stored);
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr;
+    }
+    return stored;
   }
 
   private precondition(opts: PutOptions): PutResult | null {
@@ -190,12 +276,14 @@ export class KeyObject extends DurableObject<KiwiEnv> {
   }
 
   /** Records a stored version, then does the housekeeping shared by both write paths. */
-  private async commit(key: string, row: Row): Promise<PutResult> {
+  private async commit(key: string, row: NewRow): Promise<PutResult> {
     this.ensureTable();
-    this.sql.exec(
-      "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted, storage_profile, enc) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
-      row.version_id, row.etag, row.size, row.content_type, row.updated_at, row.storage_profile, row.enc,
-    );
+    const inserted = this.sql
+      .exec<Row>(
+        "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted, storage_profile, enc, dek) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?) RETURNING *",
+        row.version_id, row.etag, row.size, row.content_type, row.updated_at, row.storage_profile, row.enc, row.dek,
+      )
+      .one();
     // The write is committed once the row exists. The marker and pruning are
     // housekeeping: they run after the reply, and their failure never turns
     // a success into a 500.
@@ -203,7 +291,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       () => this.markers.putMarker({ key, versionId: row.version_id, size: row.size, updatedAt: row.updated_at }),
       () => this.prune(key, settings(this.env).maxVersions),
     );
-    return { ok: true, entry: toMeta(row) };
+    return { ok: true, entry: toMeta(inserted) };
   }
 
   /** Buffered write, for values up to STREAM_THRESHOLD. Encrypted in the Go-compatible format. */
@@ -213,8 +301,9 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       if (refused) return refused;
 
       const versionId = newVersionId();
-      const ck = await this.cipherKey();
-      const stored = ck ? await encrypt(ck, value) : value;
+      const ring = keyring(this.env);
+      const sealed = ring ? await this.sealDek(await ring, key, versionId) : null;
+      const stored = sealed ? await encrypt(await importDek(sealed.dek), value) : value;
       const profile = this.home(opts.profile);
       const { etag } = await blobStore(this.env, profile).putBlob(versionPath(key, versionId), stored);
 
@@ -226,7 +315,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         updated_at: Date.now(),
         deleted: 0,
         storage_profile: profile,
-        enc: ck ? "gcm" : "plain",
+        enc: sealed ? "env-gcm" : "plain",
+        dek: sealed ? sealed.wrapped.buffer : null,
       });
       this.hot = value.byteLength <= settings(this.env).cacheMaxValueSize ? { versionId, value } : null;
       return result;
@@ -248,7 +338,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       }
 
       const versionId = newVersionId();
-      const encrypted = !!this.env.ENCRYPTION_KEY;
+      const encrypted = encryptionOn(this.env);
       const storedSize = encrypted ? streamCipherSize(size) : size;
       const profile = this.home(opts.profile);
       const store = blobStore(this.env, profile);
@@ -259,7 +349,9 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         return { ok: false, reason: "too-large", limit: encrypted ? maxPlainForCipher(store.maxPutSize) : store.maxPutSize };
       }
 
-      const source = encrypted ? body.pipeThrough(await encryptStream(this.rawKey(), size)) : body;
+      const ring = keyring(this.env);
+      const sealed = ring ? await this.sealDek(await ring, key, versionId) : null;
+      const source = sealed ? body.pipeThrough(await encryptStream(sealed.dek, size)) : body;
       const fixed = new FixedLengthStream(storedSize);
       const [{ etag }] = await Promise.all([
         store.putBlobStream(versionPath(key, versionId), fixed.readable, storedSize),
@@ -275,7 +367,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         updated_at: Date.now(),
         deleted: 0,
         storage_profile: profile,
-        enc: encrypted ? "gcm-stream" : "plain",
+        enc: sealed ? "env-stream" : "plain",
+        dek: sealed ? sealed.wrapped.buffer : null,
       });
     });
   }
@@ -287,49 +380,42 @@ export class KeyObject extends DurableObject<KiwiEnv> {
    * written buffered, so they always fit).
    */
   async get(key: string, versionId?: string): Promise<Entry | null> {
-    const row = versionId
-      ? !this.hasTable
-        ? null
-        : (this.sql.exec<Row>("SELECT * FROM versions WHERE version_id = ?", versionId).toArray()[0] ?? null)
-      : this.live();
+    const row = versionId ? this.byVersion(versionId) : this.live();
     if (!row || row.deleted) return null;
 
     if (this.hot?.versionId === row.version_id) return { ...toMeta(row), value: this.hot.value };
 
     const store = blobStore(this.env, row.storage_profile);
-    const path = versionPath(key, row.version_id);
-    const cfg = settings(this.env);
+    const path = versionPath(key, row.version_id, row.blob_gen);
 
-    if (row.enc === "gcm-stream" || (row.enc === "plain" && row.size > cfg.streamThreshold)) {
-      const raw = await store.getBlobStream(path);
-      if (!raw) return null;
-      const stream = row.enc === "gcm-stream" ? raw.pipeThrough(decryptStream(this.rawKey(), row.size)) : raw;
-      return { ...toMeta(row), stream };
+    const found: { value?: ArrayBuffer; stream?: ReadableStream<Uint8Array> } | null = this.streamed(row)
+      ? await store.getBlobStream(path).then(async (raw) => raw && { stream: await this.plainStream(key, row, raw) })
+      : await store.getBlob(path).then(async (raw) => raw && { value: await this.plainValue(key, row, raw) });
+
+    if (!found) {
+      // Re-encrypted between the index read and the fetch: the bytes moved, read again.
+      const now = this.byVersion(row.version_id);
+      if (now && !now.deleted && now.blob_gen !== row.blob_gen) return this.get(key, versionId);
+      return null; // pruned meanwhile: the caller sees "gone"
     }
 
-    let value = await store.getBlob(path);
-    // Pruned between the index read and the fetch; the caller sees "gone".
-    if (!value) return null;
-    if (row.enc === "gcm") {
-      const ck = await this.cipherKey();
-      if (!ck) this.rawKey(); // throws the explanatory error
-      value = await decrypt(ck!, value);
+    if (found.value) {
+      const latest = this.latest();
+      if (latest?.version_id === row.version_id && found.value.byteLength <= settings(this.env).cacheMaxValueSize) {
+        this.hot = { versionId: row.version_id, value: found.value };
+      }
     }
+    return { ...toMeta(row), ...found };
+  }
 
-    const latest = this.latest();
-    if (latest?.version_id === row.version_id && value.byteLength <= cfg.cacheMaxValueSize) {
-      this.hot = { versionId: row.version_id, value };
-    }
-    return { ...toMeta(row), value };
+  private byVersion(versionId: string): Row | null {
+    if (!this.hasTable) return null;
+    return this.sql.exec<Row>("SELECT * FROM versions WHERE version_id = ?", versionId).toArray()[0] ?? null;
   }
 
   /** Metadata of the live value (or of a given version), without touching storage. */
   async head(versionId?: string): Promise<EntryMeta | null> {
-    const r = versionId
-      ? this.hasTable
-        ? (this.sql.exec<Row>("SELECT * FROM versions WHERE version_id = ?", versionId).toArray()[0] ?? null)
-        : null
-      : this.live();
+    const r = versionId ? this.byVersion(versionId) : this.live();
     return r && !r.deleted ? toMeta(r) : null;
   }
 
@@ -377,6 +463,107 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     });
   }
 
+  /**
+   * Brings this key's stored versions under the current master key.
+   *
+   * - "rewrap": re-encrypts each version's data key with the current master
+   *   key. Only SQLite changes. For routine rotation, or a leaked master key.
+   * - "reencrypt": re-encrypts each version's bytes under a fresh data key,
+   *   written to a new object; the row switches over, then the old object is
+   *   deleted. For leaked data keys, and to convert legacy or plain versions.
+   *
+   * Idempotent: running it again only redoes work (rewrap skips versions
+   * already under the current key).
+   */
+  async rekey(key: string, mode: "rewrap" | "reencrypt"): Promise<RekeyResult> {
+    return this.serialize(async () => {
+      const result: RekeyResult = { versions: 0, rewrapped: 0, reencrypted: 0, skipped: 0, needsReencrypt: 0 };
+      if (!this.hasTable) return result;
+      const ring = await this.requireRing();
+      const rows = this.sql.exec<Row>("SELECT * FROM versions WHERE deleted = 0 ORDER BY seq").toArray();
+      for (const row of rows) {
+        result.versions++;
+        if (mode === "rewrap") {
+          if (!row.dek) {
+            result.needsReencrypt++;
+            continue;
+          }
+          if (wrappedKeyId(new Uint8Array(row.dek)) === ring.current.id) continue;
+          const aad = dekAad(key, row.version_id);
+          const wrapped = await wrapDek(ring, await unwrapDek(ring, new Uint8Array(row.dek), aad), aad);
+          this.sql.exec("UPDATE versions SET dek = ? WHERE seq = ?", wrapped.buffer, row.seq);
+          result.rewrapped++;
+        } else if (await this.reencrypt(key, row, ring)) {
+          result.reencrypted++;
+        } else {
+          result.skipped++;
+        }
+      }
+      return result;
+    });
+  }
+
+  /** Re-encrypts one version under a fresh data key. False when it was left alone. */
+  private async reencrypt(key: string, row: Row, ring: Keyring): Promise<boolean> {
+    const store = blobStore(this.env, row.storage_profile);
+    const oldPath = versionPath(key, row.version_id, row.blob_gen);
+    const gen = row.blob_gen + 1;
+    const newPath = versionPath(key, row.version_id, gen);
+    const { dek, wrapped } = await this.sealDek(ring, key, row.version_id);
+    // Above the threshold the result is chunked, so it never needs holding whole.
+    const asStream = row.size > settings(this.env).streamThreshold;
+    const storedSize = asStream ? streamCipherSize(row.size) : row.size + 28;
+    if (store.maxPutSize !== undefined && storedSize > store.maxPutSize) return false;
+
+    let etag: string;
+    if (asStream) {
+      let plain: ReadableStream<Uint8Array>;
+      if (this.streamed(row)) {
+        const raw = await store.getBlobStream(oldPath);
+        if (!raw) return false;
+        plain = await this.plainStream(key, row, raw);
+      } else {
+        const raw = await store.getBlob(oldPath); // a legacy single-shot value, bigger than today's threshold
+        if (!raw) return false;
+        plain = new Response(await this.plainValue(key, row, raw)).body!;
+      }
+      const fixed = new FixedLengthStream(storedSize);
+      [{ etag }] = await Promise.all([
+        store.putBlobStream(newPath, fixed.readable, storedSize),
+        plain.pipeThrough(await encryptStream(dek, row.size)).pipeTo(fixed.writable),
+      ]);
+    } else {
+      let value: ArrayBuffer;
+      if (this.streamed(row)) {
+        const raw = await store.getBlobStream(oldPath);
+        if (!raw) return false;
+        value = await new Response(await this.plainStream(key, row, raw)).arrayBuffer();
+      } else {
+        const raw = await store.getBlob(oldPath);
+        if (!raw) return false;
+        value = await this.plainValue(key, row, raw);
+      }
+      ({ etag } = await store.putBlob(newPath, await encrypt(await importDek(dek), value)));
+    }
+
+    // The new object is complete: switch the row to it in one statement.
+    this.sql.exec(
+      "UPDATE versions SET dek = ?, enc = ?, blob_gen = ?, etag = ? WHERE seq = ?",
+      wrapped.buffer, asStream ? "env-stream" : "env-gcm", gen, etag, row.seq,
+    );
+    // Every earlier copy, not just the last: one whose deletion failed in an
+    // earlier run still holds the bytes under an old data key. Done here, not
+    // as housekeeping, so a failure is reported: the old copies are what a
+    // re-encryption exists to get rid of. The row already points at the new
+    // copy, so running rekey again is safe and retries the delete.
+    try {
+      await store.deleteBlobs(allGenerations(key, row.version_id, gen - 1));
+    } catch (err) {
+      throw new Error(`re-encrypted ${row.version_id}, but deleting its earlier copies failed; run reencrypt again: ${err}`);
+    }
+    return true;
+  }
+
   /** Purges a key that has stayed deleted past its retention: blobs, history, everything. */
   async alarm(): Promise<void> {
     await this.serialize(async () => {
@@ -395,8 +582,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       await this.deleteVersionBlobs(
         key,
         this.sql
-          .exec<{ version_id: string; storage_profile: string }>(
-            "SELECT version_id, storage_profile FROM versions WHERE deleted = 0",
+          .exec<{ version_id: string; storage_profile: string; blob_gen: number }>(
+            "SELECT version_id, storage_profile, blob_gen FROM versions WHERE deleted = 0",
           )
           .toArray(),
       );
@@ -421,8 +608,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
   /** Keeps the newest maxVersions entries (delete markers included) and drops the rest. */
   private async prune(key: string, maxVersions: number): Promise<void> {
     const old = this.sql
-      .exec<{ seq: number; version_id: string; deleted: number; storage_profile: string }>(
-        "SELECT seq, version_id, deleted, storage_profile FROM versions ORDER BY seq DESC LIMIT -1 OFFSET ?",
+      .exec<{ seq: number; version_id: string; deleted: number; storage_profile: string; blob_gen: number }>(
+        "SELECT seq, version_id, deleted, storage_profile, blob_gen FROM versions ORDER BY seq DESC LIMIT -1 OFFSET ?",
         maxVersions,
       )
       .toArray();
