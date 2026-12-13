@@ -1,0 +1,99 @@
+import { env } from "cloudflare:workers";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import type { KeyObject } from "../src/key-object";
+
+let n = 0;
+const fresh = () => `st-${Date.now()}-${n++}`;
+const stubFor = (key: string) => env.KEYS.getByName(key) as DurableObjectStub<KeyObject>;
+const bytes = (s: string) => new TextEncoder().encode(s).buffer;
+const DAY = 24 * 60 * 60 * 1000;
+
+/** Rows written by SQL statements during fn, counted from SQLite's own cursor metrics. */
+async function rowsWritten(key: string, fn: (inst: KeyObject) => Promise<unknown>): Promise<number> {
+  return runInDurableObject(stubFor(key), async (inst: any, state) => {
+    const exec = state.storage.sql.exec.bind(state.storage.sql);
+    let w = 0;
+    inst.sql = {
+      exec: (...args: unknown[]) => {
+        const c = (exec as any)(...args);
+        const rows = c.toArray();
+        w += c.rowsWritten;
+        return { toArray: () => rows };
+      },
+    };
+    try {
+      await fn(inst);
+    } finally {
+      inst.sql = state.storage.sql;
+    }
+    return w;
+  });
+}
+
+/** Pretends the latest delete happened `days` ago. */
+const ageDelete = (key: string, days: number) =>
+  runInDurableObject(stubFor(key), (_i, state) => {
+    state.storage.sql.exec("UPDATE versions SET updated_at = updated_at - ? WHERE deleted = 1", days * DAY);
+  });
+
+describe("sqlite cost", () => {
+  it("a write is one row, a write that prunes is two", async () => {
+    const key = fresh();
+    // The key's first write also creates its table: a one-time cost.
+    expect(await rowsWritten(key, (o) => o.put(key, bytes("1")))).toBeLessThanOrEqual(3);
+    expect(await rowsWritten(key, (o) => o.put(key, bytes("2")))).toBe(1);
+    expect(await rowsWritten(key, (o) => o.put(key, bytes("3")))).toBe(1);
+    // MAX_VERSIONS is 3 in tests: the 4th write also deletes the oldest.
+    expect(await rowsWritten(key, (o) => o.put(key, bytes("4")))).toBe(2);
+  });
+
+  it("a read of a missing key leaves no storage behind", async () => {
+    const key = fresh();
+    expect(await stubFor(key).get(key)).toBeNull();
+    expect(await stubFor(key).versions()).toEqual([]);
+    const size = await runInDurableObject(stubFor(key), (_i, s) => s.storage.sql.databaseSize);
+    expect(size).toBeLessThan(16384);
+  });
+});
+
+describe("cleanup of deleted keys", () => {
+  it("keeps history during retention, then purges blobs and storage", async () => {
+    const key = fresh();
+    const stub = stubFor(key);
+    const put = await stub.put(key, bytes("old"));
+    if (!put.ok) throw new Error("put failed");
+    const v1 = put.entry.versionId;
+    await stub.delete(key);
+
+    // Within retention the alarm leaves everything alone.
+    await runDurableObjectAlarm(stub);
+    expect(new TextDecoder().decode((await stub.get(key, v1))!.value)).toBe("old");
+
+    await ageDelete(key, 31);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+
+    expect(await stub.versions()).toEqual([]);
+    expect(await stub.get(key, v1)).toBeNull();
+    expect(await env.BUCKET.head(`ver/${key}/${v1}`)).toBeNull();
+    const size = await runInDurableObject(stub, (_i, s) => s.storage.sql.databaseSize);
+    expect(size).toBeLessThan(16384);
+
+    // The key is usable again afterwards.
+    const again = await stub.put(key, bytes("new"));
+    expect(again.ok).toBe(true);
+    expect(new TextDecoder().decode((await stub.get(key))!.value)).toBe("new");
+  });
+
+  it("a key written again after its delete is not purged", async () => {
+    const key = fresh();
+    const stub = stubFor(key);
+    await stub.put(key, bytes("a"));
+    await stub.delete(key);
+    await ageDelete(key, 31);
+    await stub.put(key, bytes("back"));
+    await runDurableObjectAlarm(stub);
+    expect(new TextDecoder().decode((await stub.get(key))!.value)).toBe("back");
+    expect((await stub.versions()).length).toBe(3);
+  });
+});

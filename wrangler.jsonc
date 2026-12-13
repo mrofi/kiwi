@@ -19,7 +19,10 @@
   "vars": {
     "MAX_VERSIONS": "10",
     "MAX_VALUE_SIZE": "10485760",
-    "CACHE_MAX_VALUE_SIZE": "262144"
+    "CACHE_MAX_VALUE_SIZE": "262144",
+    // Days a deleted key keeps its history (readable by ?version=) before an
+    // alarm purges it and frees its storage. "never" keeps it forever.
+    "DELETED_KEY_RETENTION_DAYS": "30"
   }
   // Secrets (optional), set with `wrangler secret put`:
   //   AUTH_TOKEN      bearer token required on /kv routes

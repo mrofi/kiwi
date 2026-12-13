@@ -41,6 +41,9 @@ Every request for a key is routed to that key's Durable Object, so:
   readable by id.
 - **Version cap** (`MAX_VERSIONS`). Older versions and their R2 blobs are
   pruned on each write.
+- **Cleanup of deleted keys** (`DELETED_KEY_RETENTION_DAYS`). A deleted
+  key's history stays readable for 30 days by default. After that, an alarm
+  purges its blobs and its Durable Object storage.
 - **Compare-and-swap.** `If-Match: <versionId>` updates the key only if
   that version is still current. `If-None-Match: *` creates the key only
   if it does not exist. Either one fails with `412` when its condition
@@ -89,6 +92,7 @@ curl        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 | `MAX_VERSIONS` | var | `10` | Most versions kept per key, delete markers included |
 | `MAX_VALUE_SIZE` | var | `10485760` (10 MiB) | Largest `PUT` body allowed, in bytes. Larger bodies get `413` |
 | `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from R2 |
+| `DELETED_KEY_RETENTION_DAYS` | var | `30` | Days a deleted key keeps its history before it is purged. `never` keeps it forever |
 | `AUTH_TOKEN` | secret | *(unset)* | Bearer token required on `/kv` routes. Unset means no auth |
 | `ENCRYPTION_KEY` | secret | *(unset)* | Base64-encoded 32-byte key (`openssl rand -base64 32`) |
 
@@ -123,5 +127,13 @@ pnpm typecheck
   updated right after that, as best-effort housekeeping. If the marker
   update fails, it is logged and corrected by the next write to the key.
   `GET` is never affected.
+- **SQLite usage on the free plan.** Measured with SQLite's own row
+  counters: a write is 1 row written, and 2 when it also prunes an old
+  version. A key's first write costs up to 3 rows, because it also creates
+  the table. A delete is about 3 rows: the marker, the key name and the
+  alarm. A key takes about 8 KB of SQLite storage, and a read of a missing
+  key writes nothing. The free plan's 100,000 rows written a day allows
+  about 50,000 writes a day, and its 5 GB holds about 600,000 keys.
+  Purging deleted keys returns their space.
 - **Changing or removing `ENCRYPTION_KEY`** makes the existing values
   unreadable, as it does in the Go version.
