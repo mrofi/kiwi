@@ -1,0 +1,73 @@
+/**
+ * The versions table's schema and its migrations.
+ *
+ * Every key has its own Durable Object, and so its own table. Each one is
+ * upgraded on its own, when the object next wakes: the constructor runs any
+ * pending migrations, atomically, before the object serves a request.
+ *
+ * Adding a migration: append a function to MIGRATIONS. Never edit or reorder
+ * one that has been deployed, because tables already upgraded by it would
+ * not run it again. Keep migrations cheap: they run on a key's first request
+ * after a deploy, inside that request's latency.
+ */
+
+/** The table as first released: schema version 1. Later changes are migrations, not edits here. */
+const CREATE_V1 = `
+  CREATE TABLE IF NOT EXISTS versions (
+    seq          INTEGER PRIMARY KEY,
+    version_id   TEXT    NOT NULL,
+    etag         TEXT    NOT NULL,
+    size         INTEGER NOT NULL,
+    content_type TEXT,
+    updated_at   INTEGER NOT NULL,
+    deleted      INTEGER NOT NULL DEFAULT 0,
+    storage_profile TEXT NOT NULL DEFAULT 'default',
+    enc          TEXT    NOT NULL DEFAULT 'plain'
+  )`;
+
+export type Migration = (sql: SqlStorage) => void;
+
+/** MIGRATIONS[i] upgrades a table from schema version i + 1 to i + 2. Append only. */
+export const MIGRATIONS: readonly Migration[] = [];
+
+/** Where a table's schema version is kept. A table without one is at version 1. */
+const VERSION_KEY = "schema";
+
+type Storage = Pick<DurableObjectStorage, "sql" | "kv" | "transactionSync">;
+
+export const latestVersion = (migrations: readonly Migration[] = MIGRATIONS) => 1 + migrations.length;
+
+/**
+ * Creates the table at the latest schema version. Version 1 needs no record,
+ * so until the first migration exists this costs no extra row write.
+ */
+export function createTable(storage: Storage, migrations: readonly Migration[] = MIGRATIONS): void {
+  storage.transactionSync(() => {
+    storage.sql.exec(CREATE_V1);
+    for (const m of migrations) m(storage.sql);
+    if (migrations.length > 0) storage.kv.put(VERSION_KEY, latestVersion(migrations));
+  });
+}
+
+/**
+ * Brings an existing table up to the latest schema version, all steps in one
+ * transaction: if a step fails, the table stays as it was and the error
+ * surfaces. Returns the version the table was at.
+ */
+export function migrate(storage: Storage, migrations: readonly Migration[] = MIGRATIONS): number {
+  const latest = latestVersion(migrations);
+  const current = storage.kv.get<number>(VERSION_KEY) ?? 1;
+  if (current > latest) {
+    // An older build deployed over a newer one: refuse rather than misread the table.
+    throw new Error(
+      `kiwi: this key's table is at schema version ${current}, newer than this build supports (${latest}); deploy a newer Kiwi`,
+    );
+  }
+  if (current < latest) {
+    storage.transactionSync(() => {
+      for (let v = current; v < latest; v++) migrations[v - 1](storage.sql);
+      storage.kv.put(VERSION_KEY, latest);
+    });
+  }
+  return current;
+}

@@ -3,6 +3,7 @@ import { type KiwiEnv, settings } from "./config";
 import { decrypt, encrypt, importKey } from "./crypto";
 import { decryptStream, encryptStream, maxPlainForCipher, streamCipherSize } from "./stream-crypto";
 import { newVersionId } from "./ids";
+import { createTable, migrate } from "./schema";
 import { blobStore, DEFAULT_PROFILE, versionPath } from "./storage";
 
 export interface EntryMeta {
@@ -98,27 +99,19 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     this.sql = ctx.storage.sql;
     this.hasTable =
       this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'versions'").toArray().length > 0;
+    // Runs before any request is delivered: the constructor is synchronous.
+    if (this.hasTable) migrate(ctx.storage);
   }
 
   /**
    * seq is a plain rowid (no AUTOINCREMENT, so no sqlite_sequence write) and
    * version_id has no index: looking one up scans at most MAX_VERSIONS rows.
-   * Each insert or delete is then exactly one row written.
+   * Each insert or delete is then exactly one row written. The schema itself
+   * lives in schema.ts, with its migrations.
    */
   private ensureTable(): void {
     if (this.hasTable) return;
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS versions (
-        seq          INTEGER PRIMARY KEY,
-        version_id   TEXT    NOT NULL,
-        etag         TEXT    NOT NULL,
-        size         INTEGER NOT NULL,
-        content_type TEXT,
-        updated_at   INTEGER NOT NULL,
-        deleted      INTEGER NOT NULL DEFAULT 0,
-        storage_profile TEXT NOT NULL DEFAULT 'default',
-        enc          TEXT    NOT NULL DEFAULT 'plain'
-      )`);
+    createTable(this.ctx.storage);
     this.hasTable = true;
   }
 

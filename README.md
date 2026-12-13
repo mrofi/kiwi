@@ -459,6 +459,11 @@ pnpm typecheck
   missing from `GET /kv?prefix=` for a few tens of milliseconds after its
   `PUT` returns. If the marker update fails, it is logged and corrected by
   the next write to the key. `GET` of the key itself is never affected.
+- **Schema changes are migrations.** Each key's table records its schema
+  version (none means version 1) and is upgraded in one transaction when its
+  Durable Object next wakes, before it serves a request. A build older than a
+  table's schema refuses to load that key rather than misread it. See
+  `src/schema.ts`.
 - **SQLite usage on the free plan.** Measured with SQLite's own row
   counters: a write is 1 row written, and 2 when it also prunes an old
   version. A key's first write costs up to 3 rows, because it also creates
