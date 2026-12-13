@@ -119,7 +119,7 @@ export async function encryptStream(
         seen += take;
         if (seen > size) throw new Error("stream is longer than its declared size");
         if (fill === chunkSize) {
-          await emit(ctrl, pending.slice(0, fill), seen === size);
+          await emit(ctrl, pending.subarray(0, fill), seen === size); // awaited before refill
           fill = 0;
         }
       }
@@ -128,67 +128,77 @@ export async function encryptStream(
       if (!headerSent) ctrl.enqueue(header);
       if (seen !== size) throw new Error("stream is shorter than its declared size");
       // A final partial chunk, or the single empty chunk of a zero-length value.
-      if (fill > 0 || index === 0) await emit(ctrl, pending.slice(0, fill), true);
+      if (fill > 0 || index === 0) await emit(ctrl, pending.subarray(0, fill), true);
     },
   });
 }
 
-/** Decrypts a stream written by encryptStream for a plaintext of `size` bytes. */
+/**
+ * Decrypts a stream written by encryptStream for a plaintext of `size` bytes.
+ *
+ * Each byte is copied at most once: a chunk that arrives whole inside one
+ * input piece is decrypted straight from it, and only a chunk split across
+ * pieces is assembled, in one reused buffer.
+ */
 export function decryptStream(rawKey: string, size: number): TransformStream<Uint8Array, Uint8Array> {
-  let buf = new Uint8Array(0);
   let header: Uint8Array | null = null;
   let key: CryptoKey | null = null;
   let prefix: Uint8Array;
   let chunkSize = 0;
   let total = 0;
   let index = 0;
+  let pending = new Uint8Array(HEADER_SIZE); // assembles the header, then split chunks
+  let fill = 0;
 
-  const append = (data: Uint8Array) => {
-    const next = new Uint8Array(buf.byteLength + data.byteLength);
-    next.set(buf, 0);
-    next.set(data, buf.byteLength);
-    buf = next;
-  };
+  /** Bytes of the next unit: the header, then each chunk with its tag. */
+  const want = () =>
+    !header ? HEADER_SIZE : (index === total - 1 ? size - (total - 1) * chunkSize : chunkSize) + TAG_SIZE;
 
-  const expected = (i: number) =>
-    (i === total - 1 ? size - (total - 1) * chunkSize : chunkSize) + TAG_SIZE;
-
-  const drain = async (ctrl: TransformStreamDefaultController<Uint8Array>) => {
+  const consume = async (unit: Uint8Array, ctrl: TransformStreamDefaultController<Uint8Array>) => {
     if (!header) {
-      if (buf.byteLength < HEADER_SIZE) return;
-      header = buf.slice(0, HEADER_SIZE);
-      buf = buf.slice(HEADER_SIZE);
-      const view = new DataView(header.buffer);
+      header = unit.slice(); // `unit` may be the reused buffer
       if (header[0] !== STREAM_FORMAT_VERSION) throw new Error(`unknown stream format version ${header[0]}`);
-      chunkSize = view.getUint32(1);
+      chunkSize = new DataView(header.buffer).getUint32(1);
       if (chunkSize < MIN_CHUNK || chunkSize > MAX_CHUNK) throw new Error("invalid stream chunk size");
       prefix = header.slice(21, 28);
       key = await objectKey(rawKey, header.slice(5, 21));
       total = chunkCount(size, chunkSize);
+      pending = new Uint8Array(chunkSize + TAG_SIZE);
+      return;
     }
-    while (index < total && buf.byteLength >= expected(index)) {
-      const len = expected(index);
-      const last = index === total - 1;
-      const plain = await crypto.subtle.decrypt(
-        { name: "AES-GCM", iv: nonce(prefix, index, last), additionalData: header },
-        key!,
-        buf.subarray(0, len),
-      );
-      buf = buf.slice(len);
-      ctrl.enqueue(new Uint8Array(plain));
-      index++;
-    }
-    if (index === total && buf.byteLength > 0) throw new Error("stream has data after its final chunk");
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: nonce(prefix, index, index === total - 1), additionalData: header },
+      key!,
+      unit,
+    );
+    ctrl.enqueue(new Uint8Array(plain));
+    index++;
   };
 
   return new TransformStream<Uint8Array, Uint8Array>({
     async transform(input, ctrl) {
-      append(input);
-      await drain(ctrl);
+      let off = 0;
+      while (off < input.byteLength) {
+        if (header && index === total) throw new Error("stream has data after its final chunk");
+        const need = want();
+        if (fill === 0 && input.byteLength - off >= need) {
+          await consume(input.subarray(off, off + need), ctrl); // whole unit in this piece: no copy
+          off += need;
+          continue;
+        }
+        const take = Math.min(need - fill, input.byteLength - off);
+        pending.set(input.subarray(off, off + take), fill);
+        fill += take;
+        off += take;
+        if (fill === need) {
+          fill = 0;
+          // Awaited before `pending` is written again, so it is never reused while in use.
+          await consume(pending.subarray(0, need), ctrl);
+        }
+      }
     },
-    async flush(ctrl) {
-      await drain(ctrl);
-      if (!header || index !== total) throw new Error("stream is truncated");
+    async flush() {
+      if (!header || index !== total || fill !== 0) throw new Error("stream is truncated");
     },
   });
 }

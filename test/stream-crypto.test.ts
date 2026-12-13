@@ -124,3 +124,31 @@ describe("maxPlainForCipher", () => {
     expect(maxPlainForCipher(100 * 1024 * 1024)).toBe(104_831_972);
   });
 });
+
+describe("stream decryption with any input piece size", () => {
+  const n = 4 * CHUNK + 100;
+  const unit = CHUNK + TAG_SIZE;
+  // Single bytes, exact header and chunk sizes, one over, several chunks, and the whole object at once.
+  const pieces = [1, 7, HEADER_SIZE, HEADER_SIZE + 1, unit, unit + 1, 3 * unit + 5, 1 << 20];
+  const openIn = (ct: Uint8Array, piece: number, size = n) => collect(source(ct, piece).pipeThrough(decryptStream(KEY, size)));
+
+  for (const piece of pieces) {
+    it(`pieces of ${piece} bytes: round-trips, and rejects tampering, truncation and extra data`, async () => {
+      const data = plaintext(n);
+      const ct = await seal(data);
+      expect(await openIn(ct, piece)).toEqual(data);
+
+      const flipped = ct.slice();
+      flipped[HEADER_SIZE + 2 * unit + 3] ^= 1;
+      await expect(openIn(flipped, piece)).rejects.toThrow();
+      await expect(openIn(ct.slice(0, ct.byteLength - 1), piece)).rejects.toThrow(/truncated/);
+      await expect(openIn(ct.slice(0, HEADER_SIZE + 2 * unit), piece)).rejects.toThrow(/truncated/);
+      await expect(openIn(new Uint8Array([...ct, 0]), piece)).rejects.toThrow(/after its final chunk/);
+    });
+  }
+
+  it("an empty value, in one piece", async () => {
+    const ct = await seal(new Uint8Array(0));
+    expect((await openIn(ct, 1 << 20, 0)).byteLength).toBe(0);
+  });
+});
