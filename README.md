@@ -354,6 +354,52 @@ How to read these:
   history and supports compare-and-swap. KV reads, however, are cached in
   every Cloudflare location, while a Kiwi key lives in one place.
 
+### Large (streamed) values
+
+Values over `STREAM_THRESHOLD` (1 MiB) stream rather than being buffered.
+Storage operations cost the same as for small values: 2 R2 writes per
+`PUT`, one R2 read per `GET`. Values over 256 KiB were never held in the
+memory cache, so streaming doesn't add R2 reads either. Three costs
+change:
+
+- **Durable Object time depends on the client's connection speed.** The
+  key's Durable Object is busy for the whole upload or download, and it is
+  billed for that time at 128 MB: seconds × 0.125 GB-s.
+
+  | Transfer | At 50 Mbps | At 10 Mbps |
+  |---|---|---|
+  | 10 MB | 1.6 s → 0.2 GB-s | 8 s → 1 GB-s |
+  | 100 MB | 16 s → 2 GB-s | 80 s → 10 GB-s |
+
+  The paid plan includes 400,000 GB-s a month. That's about 200,000
+  transfers of 100 MB at 50 Mbps. After that it's $12.50 per million
+  GB-s, about $0.000125 for a 100 MB transfer at 10 Mbps. The free plan
+  includes 13,000 GB-s a day, about 6,500 transfers of 100 MB at 50 Mbps.
+- **Storage is multiplied by the versions kept.** A 100 MB value with
+  `MAX_VERSIONS=10` can hold 1 GB. Lower `MAX_VERSIONS` for keys that
+  store large files.
+- **Egress depends on the storage backend.** R2 doesn't charge for data
+  sent out. S3 providers usually do: AWS bills data transfer to the
+  internet, Cloudflare included, per GB. IDrive e2 is free up to 3× the
+  data stored, then $0.01/GB.
+
+Example: 10,000 files of 10 MB (100 GB live), 100K uploads and 1M
+downloads a month, `MAX_VERSIONS=3` (so Kiwi stores up to 300 GB):
+
+| | Workers KV | Kiwi + R2 | Kiwi + S3 (Cloudflare only) |
+|---|---|---|---|
+| Clients at 50 Mbps | $54.50 | **$10.38** | $5.01 + provider |
+| Clients at 10 Mbps | $54.50 | **$19.13** | $13.77 + provider |
+
+- **Workers KV:** $49.50 of that is storage (100 GB at $0.50/GB). KV
+  keeps only the latest version and accepts values up to 25 MiB.
+- **Kiwi + R2:** the bill is mostly R2 storage ($5.37) and, for slow
+  clients, Durable Object duration ($8.75).
+- **Kiwi + S3:** the 10 TB of downloads a month is the provider's biggest
+  line. On IDrive e2 it's about $91 of egress after the free 900 GB; on
+  AWS it's higher. For large files that are read often, R2's free egress
+  makes Kiwi + R2 the cheapest choice.
+
 ### Free plan, per day
 
 | | Workers KV | Kiwi + R2 | Kiwi + S3 (Cloudflare only) |
