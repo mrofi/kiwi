@@ -69,7 +69,10 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
   const invalid = validateKey(key);
   if (invalid) return text(400, invalid);
 
-  const stub = env.KEYS.getByName(key) as DurableObjectStub<KeyObject>;
+  // The hint only matters the first time a key's object is created; after
+  // that the object stays where it is and the hint is ignored.
+  const hint = settings(env).locationHint;
+  const stub = env.KEYS.getByName(key, hint ? { locationHint: hint } : undefined) as DurableObjectStub<KeyObject>;
 
   if (sub === "versions") {
     if (req.method !== "GET") return text(405, "method not allowed", { Allow: "GET" });

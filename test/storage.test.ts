@@ -11,7 +11,7 @@ const DAY = 24 * 60 * 60 * 1000;
 
 /** Rows written by SQL statements during fn, counted from SQLite's own cursor metrics. */
 async function rowsWritten(key: string, fn: (inst: KeyObject) => Promise<unknown>): Promise<number> {
-  return runInDurableObject(stubFor(key), async (inst: any, state) => {
+  return runInDurableObject<KeyObject, number>(stubFor(key), async (inst: any, state) => {
     const exec = state.storage.sql.exec.bind(state.storage.sql);
     let w = 0;
     inst.sql = {

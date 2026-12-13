@@ -22,7 +22,11 @@
     "CACHE_MAX_VALUE_SIZE": "262144",
     // Days a deleted key keeps its history (readable by ?version=) before an
     // alarm purges it and frees its storage. "never" keeps it forever.
-    "DELETED_KEY_RETENTION_DAYS": "30"
+    "DELETED_KEY_RETENTION_DAYS": "30",
+    // Region where each key's Durable Object is created on first use:
+    // wnam, enam, sam, weur, eeur, apac, apac-ne, apac-se, oc, afr, me.
+    // Empty = near whoever uses the key first. Existing keys never move.
+    "LOCATION_HINT": ""
   }
   // Secrets (optional), set with `wrangler secret put`:
   //   AUTH_TOKEN      bearer token required on /kv routes

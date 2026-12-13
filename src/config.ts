@@ -4,6 +4,8 @@ export type KiwiEnv = Env & {
   AUTH_TOKEN?: string;
   /** Base64 32-byte key; set enables AES-256-GCM at-rest encryption. */
   ENCRYPTION_KEY?: string;
+  /** Optional var; see LOCATION_HINTS. */
+  LOCATION_HINT?: string;
 };
 
 export interface Settings {
@@ -12,6 +14,25 @@ export interface Settings {
   cacheMaxValueSize: number;
   /** How long a deleted key keeps its history before it is purged; null = forever. */
   deletedRetentionMs: number | null;
+  /** Region a key's Durable Object is created in, on its first use; undefined = near that first request. */
+  locationHint: DurableObjectLocationHint | undefined;
+}
+
+export const LOCATION_HINTS: readonly DurableObjectLocationHint[] = [
+  "wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me",
+];
+
+let warnedHint: string | null = null;
+
+export function locationHint(raw: unknown): DurableObjectLocationHint | undefined {
+  const v = String(raw ?? "").trim().toLowerCase();
+  if (v === "") return undefined;
+  if ((LOCATION_HINTS as readonly string[]).includes(v)) return v as DurableObjectLocationHint;
+  if (warnedHint !== v) {
+    warnedHint = v;
+    console.warn(`kiwi: ignoring unknown LOCATION_HINT "${v}"; expected one of ${LOCATION_HINTS.join(", ")}`);
+  }
+  return undefined;
 }
 
 function int(raw: unknown, fallback: number): number {
@@ -34,5 +55,6 @@ export function settings(env: KiwiEnv): Settings {
     maxValueSize: int(env.MAX_VALUE_SIZE, 10 * 1024 * 1024),
     cacheMaxValueSize: int(env.CACHE_MAX_VALUE_SIZE, 256 * 1024),
     deletedRetentionMs: retention(env.DELETED_KEY_RETENTION_DAYS),
+    locationHint: locationHint(env.LOCATION_HINT),
   };
 }

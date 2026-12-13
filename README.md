@@ -93,6 +93,7 @@ curl        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 | `MAX_VALUE_SIZE` | var | `10485760` (10 MiB) | Largest `PUT` body allowed, in bytes. Larger bodies get `413` |
 | `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from R2 |
 | `DELETED_KEY_RETENTION_DAYS` | var | `30` | Days a deleted key keeps its history before it is purged. `never` keeps it forever |
+| `LOCATION_HINT` | var | *(empty)* | Region where a key's Durable Object is created on first use: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. Empty means near the first request. Unknown values are logged and ignored |
 | `AUTH_TOKEN` | secret | *(unset)* | Bearer token required on `/kv` routes. Unset means no auth |
 | `ENCRYPTION_KEY` | secret | *(unset)* | Base64-encoded 32-byte key (`openssl rand -base64 32`) |
 
@@ -116,10 +117,13 @@ pnpm typecheck
 
 ## Trade-offs and edge cases
 
-- **Location.** Each key's Durable Object lives in one location, chosen
-  near where the key is first used. Reads from far away pay that
-  round-trip. In exchange, every read is strongly consistent and there
-  is no stale window.
+- **Location.** Each key's Durable Object lives in one data centre, chosen
+  when the key is first used: near that first request, or in the
+  `LOCATION_HINT` region if one is set. It never moves after that, so
+  changing `LOCATION_HINT` affects only keys created afterwards, and keys
+  purged and created again. Reads from far away pay the round trip. In
+  exchange, every read is strongly consistent and there is no stale
+  window.
 - **Per-key throughput.** One Durable Object handles roughly 1k requests
   per second. Spread hot traffic across several keys rather than one.
 - **Listing can briefly lag a write.** The write is committed once the

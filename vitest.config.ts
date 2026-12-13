@@ -17,6 +17,7 @@ export default defineConfig({
           worker({
             AUTH_TOKEN: "test-token",
             ENCRYPTION_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            LOCATION_HINT: "apac",
           }),
         ],
         test: { name: "secure", include: ["test/secure/*.test.ts"] },
