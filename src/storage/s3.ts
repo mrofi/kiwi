@@ -1,5 +1,5 @@
 import { AwsClient } from "aws4fetch";
-import { type BlobStore, type Marker, type MarkerPage, VERSION_PREFIX, versionTime } from "./types";
+import { type BlobStore, type Marker, type MarkerPage, markerDir, splitKey, versionTime } from "./types";
 
 export interface S3Config {
   /** e.g. https://s3.us-east-1.amazonaws.com, https://sgp1.digitaloceanspaces.com, http://localhost:9000 */
@@ -13,7 +13,6 @@ export interface S3Config {
   forcePathStyle: boolean;
 }
 
-const MARKER_PREFIX = "kv/";
 /** Workers allow 6 simultaneous outgoing connections per request. */
 const PARALLEL = 6;
 
@@ -37,11 +36,18 @@ const tag = (xml: string, name: string) => {
   return m ? xmlText(m[1]) : null;
 };
 
-/** Marker object name: kv/<key>/<versionId>.<size>. S3 listings carry no custom metadata, so the name does. */
-const markerPath = (m: Marker) => `${MARKER_PREFIX}${m.key}/${m.versionId}.${m.size}`;
+/** A key's marker folder: [<ns>/]kv/<key>/. */
+const markerFolder = (fullKey: string) => {
+  const { ns, key } = splitKey(fullKey);
+  return `${markerDir(ns)}${key}/`;
+};
 
-function parseMarker(path: string): Marker | null {
-  const rest = path.slice(MARKER_PREFIX.length);
+/** Marker object name: [<ns>/]kv/<key>/<versionId>.<size>. S3 listings carry no custom metadata, so the name does. */
+const markerPath = (m: Marker) => `${markerFolder(m.key)}${m.versionId}.${m.size}`;
+
+/** Parses a marker path from the listing of one namespace's marker folder `dir`. */
+function parseMarker(path: string, dir: string): Marker | null {
+  const rest = path.slice(dir.length);
   const slash = rest.lastIndexOf("/");
   if (slash <= 0) return null;
   const [versionId, size] = rest.slice(slash + 1).split(".");
@@ -143,10 +149,11 @@ export class S3BlobStore implements BlobStore {
     }
   }
 
-  private async list(prefix: string, cursor: string | undefined, limit: number, delimiter?: string) {
+  private async list(prefix: string, cursor: string | undefined, limit: number, delimiter?: string, startAfter?: string) {
     const query: Record<string, string> = { "list-type": "2", prefix, "max-keys": String(limit) };
     if (cursor) query["continuation-token"] = cursor;
     if (delimiter) query.delimiter = delimiter;
+    if (startAfter) query["start-after"] = startAfter;
     const res = await this.send("GET", "", { query });
     if (!res.ok) return this.fail("list", res);
     const xml = await res.text();
@@ -158,7 +165,7 @@ export class S3BlobStore implements BlobStore {
 
   /** All marker objects of one key: normally one, two for a moment while it is replaced. */
   private async markersOf(key: string): Promise<string[]> {
-    return (await this.list(`${MARKER_PREFIX}${key}/`, undefined, 1000)).paths;
+    return (await this.list(markerFolder(key), undefined, 1000)).paths;
   }
 
   async putMarker(m: Marker) {
@@ -175,17 +182,18 @@ export class S3BlobStore implements BlobStore {
     await this.deleteBlobs(await this.markersOf(key));
   }
 
-  async listVersionKeys(cursor: string | undefined, limit: number) {
-    const { prefixes, next } = await this.list(VERSION_PREFIX, cursor, limit, "/");
-    return { keys: prefixes.map((p) => p.slice(VERSION_PREFIX.length, -1)), cursor: next };
+  async listPrefixes(prefix: string, page: { cursor?: string; startAfter?: string }, limit: number) {
+    const { prefixes, next } = await this.list(prefix, page.cursor, limit, "/", page.startAfter);
+    return { prefixes, cursor: next };
   }
 
-  async listMarkers(prefix: string, cursor: string | undefined, limit: number): Promise<MarkerPage> {
-    const { paths, next } = await this.list(MARKER_PREFIX + prefix, cursor, limit);
+  async listMarkers(prefix: string, cursor: string | undefined, limit: number, ns = ""): Promise<MarkerPage> {
+    const dir = markerDir(ns);
+    const { paths, next } = await this.list(dir + prefix, cursor, limit);
     // A key briefly has two markers while one replaces the other: keep the newest.
     const byKey = new Map<string, Marker>();
     for (const p of paths) {
-      const m = parseMarker(p);
+      const m = parseMarker(p, dir);
       if (!m) continue;
       const seen = byKey.get(m.key);
       if (!seen || m.versionId > seen.versionId) byKey.set(m.key, m);

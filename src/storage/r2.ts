@@ -1,6 +1,9 @@
-import { type BlobStore, type Marker, type MarkerPage, VERSION_PREFIX } from "./types";
+import { type BlobStore, type Marker, type MarkerPage, markerDir, splitKey } from "./types";
 
-const MARKER_PREFIX = "kv/";
+const markerPath = (fullKey: string) => {
+  const { ns, key } = splitKey(fullKey);
+  return markerDir(ns) + key;
+};
 
 /**
  * R2 through its Worker binding. Markers are empty objects at kv/<key>
@@ -37,28 +40,26 @@ export class R2BlobStore implements BlobStore {
   }
 
   async putMarker(m: Marker) {
-    await this.bucket.put(MARKER_PREFIX + m.key, new Uint8Array(0), {
+    await this.bucket.put(markerPath(m.key), new Uint8Array(0), {
       customMetadata: { versionId: m.versionId, size: String(m.size), updatedAt: String(m.updatedAt) },
     });
   }
 
   async deleteMarker(key: string) {
-    await this.bucket.delete(MARKER_PREFIX + key);
+    await this.bucket.delete(markerPath(key));
   }
 
-  async listVersionKeys(cursor: string | undefined, limit: number) {
-    const page = await this.bucket.list({ prefix: VERSION_PREFIX, delimiter: "/", cursor, limit });
-    return {
-      keys: page.delimitedPrefixes.map((p) => p.slice(VERSION_PREFIX.length, -1)),
-      cursor: page.truncated ? page.cursor : null,
-    };
+  async listPrefixes(prefix: string, page: { cursor?: string; startAfter?: string }, limit: number) {
+    const res = await this.bucket.list({ prefix, delimiter: "/", cursor: page.cursor, startAfter: page.startAfter, limit });
+    return { prefixes: res.delimitedPrefixes, cursor: res.truncated ? res.cursor : null };
   }
 
-  async listMarkers(prefix: string, cursor: string | undefined, limit: number): Promise<MarkerPage> {
-    const page = await this.bucket.list({ prefix: MARKER_PREFIX + prefix, cursor, limit, include: ["customMetadata"] });
+  async listMarkers(prefix: string, cursor: string | undefined, limit: number, ns = ""): Promise<MarkerPage> {
+    const dir = markerDir(ns);
+    const page = await this.bucket.list({ prefix: dir + prefix, cursor, limit, include: ["customMetadata"] });
     return {
       markers: page.objects.map((o) => ({
-        key: o.key.slice(MARKER_PREFIX.length),
+        key: o.key.slice(dir.length),
         versionId: o.customMetadata?.versionId ?? "",
         size: Number(o.customMetadata?.size ?? 0),
         updatedAt: Number(o.customMetadata?.updatedAt) || o.uploaded.getTime(),

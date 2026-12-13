@@ -4,7 +4,7 @@ import { type S3Config, S3BlobStore } from "./s3";
 import type { BlobStore } from "./types";
 
 export type { BlobStore, Marker } from "./types";
-export { versionPath } from "./types";
+export { joinKey, nsDir, splitKey, VERSION_PREFIX, versionPath } from "./types";
 
 /**
  * Storage profiles: named buckets, each optionally tied to a region.

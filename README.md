@@ -30,6 +30,7 @@ client ──► Worker (router, auth, size limits)
            ├─ memory: latest value (hot cache, never stale)
            └─ R2 / S3: ver/<key>/<versionId>  immutable version bytes
                       kv/<key>                empty marker, only while live (for listing)
+                      <user_id>/ver/…, <user_id>/kv/…   the same, for each Clerk user
 ```
 
 Every request for a key is routed to that key's Durable Object, so:
@@ -82,8 +83,12 @@ Every request for a key is routed to that key's Durable Object, so:
   [Encryption](#encryption).
 - **Bearer auth, required by default** (`AUTH_TOKEN`). Workers URLs are
   public, so without a token `/kv` answers `503` until you set
-  `AUTH_TOKEN` (or explicitly opt out with `ALLOW_ANONYMOUS=true`). The
-  token is compared in constant time.
+  `AUTH_TOKEN` or `CLERK_SECRET_KEY` (or explicitly opt out with
+  `ALLOW_ANONYMOUS=true`). The token is compared in constant time.
+- **Clerk API keys, per-user storage** (`CLERK_SECRET_KEY`). Users of your
+  Clerk app can call Kiwi with their own Clerk API key. Each gets a private
+  namespace under their user id, and a storage limit read from their Clerk
+  metadata. See [Clerk users](#clerk-users).
 - **Content-Type is kept.** The `Content-Type` sent with a `PUT` is
   returned on `GET`.
 
@@ -98,6 +103,8 @@ Every request for a key is routed to that key's Durable Object, so:
 | `GET` | `/kv/{key}/versions` | Version history, newest first |
 | `DELETE` | `/kv/{key}` | Delete. Leaves a delete marker; history stays |
 | `GET` | `/kv?prefix=&cursor=&limit=` | List live keys: `{ keys: [{Key, Size, LastModified, VersionID}], cursor }` |
+| `GET` | `/usage` | Clerk callers: `{ subject, used, limit }` in bytes. `404` for other callers |
+| `POST` | `/admin/rekey?mode=&profile=&cursor=` | Re-key stored versions (`ADMIN_TOKEN`); see [Rotating the master key](#rotating-the-master-key) |
 | `GET` | `/healthz` | Liveness |
 | `GET` | `/readyz` | Readiness: `200` if the storage backend is reachable, `503` if not |
 
@@ -127,6 +134,10 @@ curl -H "$AUTH"        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 | `ALLOW_ANONYMOUS` | var | `false` | `true` serves `/kv` without a token when `AUTH_TOKEN` is unset. Only for private networks or throwaway use |
 | `ENCRYPTION_KEY` | secret | *(unset)* | Master key: base64-encoded 32 bytes (`openssl rand -base64 32`). Turns on encryption for new writes |
 | `ENCRYPTION_KEYS_PREVIOUS` | secret | *(unset)* | Earlier master keys, comma-separated, kept only during a [rotation](#rotating-the-master-key) |
+| `CLERK_SECRET_KEY` | secret | *(unset)* | Your Clerk secret key (`sk_…`). Accepts Clerk API keys (`ak_…`) as bearer tokens |
+| `CLERK_STORAGE_LIMIT_KEY` | var | *(unset)* | Clerk metadata field with each user's storage limit, e.g. `KIWI_MAX_LIMIT` |
+| `CLERK_DEFAULT_STORAGE_LIMIT` | var | *(unset: no limit)* | Limit for users without that field, e.g. `100MB` |
+| `CLERK_API_URL` | var | `https://api.clerk.com` | Clerk Backend API base URL |
 | `ADMIN_TOKEN` | secret | *(unset)* | Bearer token for `/admin/rekey`. Separate from `AUTH_TOKEN`, so data clients can't start a re-encryption. Without it, admin endpoints are off |
 
 ## Large values
@@ -182,6 +193,61 @@ objectKey = HKDF-SHA256(ENCRYPTION_KEY, salt, "kiwi stream v1")
 - **Each version records its format.** Its row says `plain`, `env-gcm` or
   `env-stream` (or, for values written before envelope encryption, `gcm`
   or `gcm-stream`), so reads never guess.
+
+## Clerk users
+
+With `CLERK_SECRET_KEY` set, Kiwi accepts
+[Clerk API keys](https://clerk.com/docs/guides/development/machine-auth/api-keys)
+(enable them in the Clerk Dashboard). A user creates a key in your app and
+calls Kiwi with it:
+
+```bash
+curl -X PUT -H "Authorization: Bearer ak_…" --data-binary @notes.txt https://…/kv/notes
+```
+
+- **Each user has a private namespace.** `/kv/notes` from user `user_123`
+  is stored under `user_123/` in the bucket (`user_123/ver/notes/…`), in
+  its own Durable Object. Users can't see or reach each other's keys,
+  including through listing. Keys owned by an organization's API key go
+  under `org_…/`. `AUTH_TOKEN` keeps working for the shared namespace,
+  which Clerk users can't reach.
+- **Verification is cached for 60 seconds.** Kiwi calls Clerk's
+  `POST /v1/api_keys/verify` for a key it hasn't seen lately. A revoked key
+  can keep working for up to a minute. Rejections are cached for 10
+  seconds. If Clerk can't be reached, requests get `503`, not `401`.
+
+### Storage limits
+
+Set `CLERK_STORAGE_LIMIT_KEY` to the name of a metadata field, for example
+`KIWI_MAX_LIMIT`, and set it on a user in Clerk:
+
+```json
+{ "KIWI_MAX_LIMIT": "500MB" }
+```
+
+- **Where it's read.** Kiwi reads the field from the user's (or
+  organization's) **private metadata**, then public metadata. It never
+  reads unsafe metadata, which users can edit from the browser.
+- **The value.** A number of bytes, or a size such as `500MB`, `1.5GB` or
+  `10GiB` (KB/MB/GB/TB are powers of 1000, KiB/MiB/GiB/TiB of 1024).
+- **Missing or invalid.** Users without the field get
+  `CLERK_DEFAULT_STORAGE_LIMIT`, or no limit if that isn't set either. A
+  value that isn't a size refuses that user's writes with `500` rather than
+  being treated as unlimited.
+- **What counts.** Every version a user keeps: history up to
+  `MAX_VERSIONS`, plus deleted keys still within their retention period.
+  Space comes back as old versions are pruned and deleted keys are purged.
+  Lower `MAX_VERSIONS` to make a limit go further.
+- **When it's full.** A write that would go over gets `507 Insufficient
+  Storage`, with `X-Storage-Used` and `X-Storage-Limit` headers. It's
+  refused before the upload is read.
+- **Exact under concurrency.** Each user's usage is kept in its own Durable
+  Object (`USAGE`), and a write reserves its size before uploading, so
+  parallel uploads can't overshoot together.
+- **Limit changes apply within 5 minutes,** which is how long they are
+  cached.
+- **Cost.** A Clerk user's write also writes one row to their usage
+  counter, so it counts as 2 SQLite rows instead of 1.
 
 ## Encryption
 

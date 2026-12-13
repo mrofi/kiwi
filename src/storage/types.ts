@@ -1,4 +1,20 @@
 /**
+ * A full key names one Durable Object and one set of objects in the bucket:
+ *   "<key>"       the shared namespace (AUTH_TOKEN, anonymous)
+ *   "<ns>/<key>"  a Clerk user's or organization's own (ns = user_… or org_…)
+ * Keys never contain '/', so the first '/' splits them unambiguously.
+ */
+export function splitKey(full: string): { ns: string; key: string } {
+  const i = full.indexOf("/");
+  return i < 0 ? { ns: "", key: full } : { ns: full.slice(0, i), key: full.slice(i + 1) };
+}
+export const joinKey = (ns: string, key: string) => (ns ? `${ns}/${key}` : key);
+/** Top-level folder of a namespace in the bucket: "" or "<ns>/". */
+export const nsDir = (ns: string) => (ns ? `${ns}/` : "");
+/** Where a namespace's listing markers live. */
+export const markerDir = (ns: string) => `${nsDir(ns)}kv/`;
+
+/**
  * Where Kiwi keeps bytes. The Durable Object's SQLite stays the source of
  * truth for which version is current; a BlobStore only holds:
  *   - immutable version blobs, under ver/<key>/<versionId>
@@ -37,18 +53,25 @@ export interface BlobStore {
   /** Deleting a missing blob is not an error. */
   deleteBlobs(paths: string[]): Promise<void>;
 
-  /** Records that key is live at this version, replacing any older marker. */
+  /** Records that a (full) key is live at this version, replacing any older marker. */
   putMarker(marker: Marker): Promise<void>;
-  /** Removes the key from listings. */
+  /** Removes a (full) key from listings. */
   deleteMarker(key: string): Promise<void>;
-  /** Live keys starting with prefix, sorted, at most limit (≤1000) per page. */
-  listMarkers(prefix: string, cursor: string | undefined, limit: number): Promise<MarkerPage>;
+  /**
+   * Live keys of one namespace starting with prefix, sorted, at most limit
+   * (≤1000) per page. Returned keys are without the namespace.
+   */
+  listMarkers(prefix: string, cursor: string | undefined, limit: number, ns?: string): Promise<MarkerPage>;
 
   /**
-   * Keys that have version blobs here, sorted, one page at a time. Covers
-   * deleted keys still in retention, which have no listing marker.
+   * The "folders" directly under `prefix` (names ending in '/'), sorted, one
+   * page at a time. Starts after `startAfter` when given.
    */
-  listVersionKeys(cursor: string | undefined, limit: number): Promise<{ keys: string[]; cursor: string | null }>;
+  listPrefixes(
+    prefix: string,
+    page: { cursor?: string; startAfter?: string },
+    limit: number,
+  ): Promise<{ prefixes: string[]; cursor: string | null }>;
 
   /** Throws when the backend cannot be reached or refuses our credentials. */
   ping(): Promise<void>;
@@ -61,8 +84,10 @@ export const VERSION_PREFIX = "ver/";
  * the generation, so a row never points at bytes it can't decrypt, even if
  * the re-encryption stops halfway.
  */
-export const versionPath = (key: string, versionId: string, gen = 0) =>
-  `${VERSION_PREFIX}${key}/${versionId}${gen > 0 ? `.g${gen}` : ""}`;
+export function versionPath(fullKey: string, versionId: string, gen = 0): string {
+  const { ns, key } = splitKey(fullKey);
+  return `${nsDir(ns)}${VERSION_PREFIX}${key}/${versionId}${gen > 0 ? `.g${gen}` : ""}`;
+}
 
 /** Version ids start with 12 hex digits of epoch milliseconds (see ids.ts). */
 export const versionTime = (versionId: string) => parseInt(versionId.slice(0, 12), 16) || 0;

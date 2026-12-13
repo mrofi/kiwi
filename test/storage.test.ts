@@ -182,9 +182,9 @@ describe("listing keys that have versions (for rekey)", () => {
     const seen: string[] = [];
     let cursor: string | undefined;
     do {
-      const page = await store.listVersionKeys(cursor, 2);
-      expect(page.keys.length).toBeLessThanOrEqual(2);
-      seen.push(...page.keys);
+      const page = await store.listPrefixes("ver/", { cursor }, 2);
+      expect(page.prefixes.length).toBeLessThanOrEqual(2);
+      seen.push(...page.prefixes.map((p) => p.slice("ver/".length, -1)));
       cursor = page.cursor ?? undefined;
     } while (cursor);
     expect(new Set(seen).size).toBe(seen.length); // each key once, though some have several versions

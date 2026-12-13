@@ -1,10 +1,13 @@
 import { type KiwiEnv, settings } from "./config";
 import type { EntryMeta, KeyObject, RekeyResult } from "./key-object";
+import type { BlobStore } from "./storage";
+import { BadLimit, ClerkUnavailable, isClerkKey, storageLimit, verifyApiKey } from "./clerk";
 import { encryptionOn, keyring } from "./envelope";
-import { blobStore, profileLocationHint, profileNames, routeFor } from "./storage";
+import { blobStore, joinKey, nsDir, profileLocationHint, profileNames, routeFor, VERSION_PREFIX } from "./storage";
 import { validateKey } from "./validate";
 
 export { KeyObject } from "./key-object";
+export { UsageObject } from "./usage";
 
 const text = (status: number, body: string, headers?: HeadersInit) =>
   new Response(body ? body + "\n" : null, { status, headers: { "Content-Type": "text/plain; charset=utf-8", ...headers } });
@@ -27,9 +30,29 @@ function entryHeaders(e: EntryMeta): Headers {
  * Secure by default: a Worker URL is public, so with no AUTH_TOKEN the /kv
  * routes refuse every request unless ALLOW_ANONYMOUS is explicitly "true".
  */
-function authorize(req: Request, env: KiwiEnv): "ok" | "denied" | "unconfigured" {
-  if (!env.AUTH_TOKEN) return env.ALLOW_ANONYMOUS?.trim().toLowerCase() === "true" ? "ok" : "unconfigured";
-  return bearerIs(req, env.AUTH_TOKEN) ? "ok" : "denied";
+/**
+ * Who a /kv request is from:
+ * - AUTH_TOKEN, or anonymous when ALLOW_ANONYMOUS is "true": the shared namespace
+ * - a Clerk API key (ak_…), when CLERK_SECRET_KEY is set: its subject's own namespace
+ */
+type Caller = { ns: ""; subject?: undefined } | { ns: string; subject: string };
+
+async function authenticate(req: Request, env: KiwiEnv): Promise<Caller | Response> {
+  const anonymous = env.ALLOW_ANONYMOUS?.trim().toLowerCase() === "true";
+  if (!env.AUTH_TOKEN && !env.CLERK_SECRET_KEY && !anonymous) {
+    console.error("kiwi: refusing /kv requests: set AUTH_TOKEN or CLERK_SECRET_KEY, or ALLOW_ANONYMOUS=true for an open store");
+    return text(503, "kiwi is not configured: set AUTH_TOKEN or CLERK_SECRET_KEY (or ALLOW_ANONYMOUS=true)");
+  }
+  const header = req.headers.get("Authorization");
+  if (env.AUTH_TOKEN && bearerIs(req, env.AUTH_TOKEN)) return { ns: "" };
+  const token = header?.match(/^Bearer (.+)$/)?.[1]?.trim();
+  if (token && env.CLERK_SECRET_KEY && isClerkKey(token)) {
+    const subject = await verifyApiKey(env, token);
+    if (subject) return { ns: subject, subject };
+  } else if (!header && anonymous) {
+    return { ns: "" };
+  }
+  return text(401, "unauthorized", { "WWW-Authenticate": 'Bearer realm="kiwi"' });
 }
 
 /** Constant-time check of the Authorization header against a token. */
@@ -70,7 +93,14 @@ async function readBody(req: Request, limit: number): Promise<ArrayBuffer | "too
   return out.buffer;
 }
 
-async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, sub: string | undefined): Promise<Response> {
+async function handleKey(
+  req: Request,
+  env: KiwiEnv,
+  url: URL,
+  rawKey: string,
+  sub: string | undefined,
+  caller: Caller,
+): Promise<Response> {
   let key: string;
   try {
     key = decodeURIComponent(rawKey);
@@ -79,12 +109,16 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
   }
   const invalid = validateKey(key);
   if (invalid) return text(400, invalid);
+  // Routes match the key as the client names it; the object and the bucket
+  // paths use the full key, inside the caller's namespace.
+  const shortKey = key;
+  key = joinKey(caller.ns, key);
 
   // The profile a new key would be homed in, from its prefix and where the
   // request comes from. Both the location hint and the profile only take
   // effect when the key is new; an existing key keeps its object and bucket.
   const cf = req.cf as { country?: string; continent?: string } | undefined;
-  const profile = routeFor(env, key, { country: cf?.country, continent: cf?.continent });
+  const profile = routeFor(env, shortKey, { country: cf?.country, continent: cf?.continent });
   const hint = profileLocationHint(env, profile);
   const stub = env.KEYS.getByName(key, hint ? { locationHint: hint } : undefined) as DurableObjectStub<KeyObject>;
 
@@ -131,6 +165,7 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
         ifNoneMatch: req.headers.get("If-None-Match")?.trim() === "*",
         contentType: req.headers.get("Content-Type"),
         profile,
+        storageLimit: caller.subject ? await storageLimit(env, caller.subject) : null,
       };
 
       let result;
@@ -152,6 +187,12 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
         if (result.reason === "too-large") {
           return text(413, `value exceeds this key's storage limit of ${result.limit} bytes`);
         }
+        if (result.reason === "quota") {
+          return text(507, `storage limit reached: ${result.used} of ${result.limit} bytes used`, {
+            "X-Storage-Used": String(result.used),
+            "X-Storage-Limit": String(result.limit),
+          });
+        }
         return text(412, "precondition failed", result.current ? { "X-Version-Id": result.current.versionId } : undefined);
       }
       return new Response(null, { status: 200, headers: entryHeaders(result.entry) });
@@ -165,6 +206,67 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
 }
 
 /** GET /kv?prefix=&cursor=&limit= — live keys, sorted, one storage list call per page. */
+/**
+ * Where a rekey sweep is: in a top-level folder of the bucket that holds
+ * versions ("ver/" for the shared namespace, "<subject>/" for a Clerk one),
+ * and at a cursor inside it.
+ */
+type SweepPos = { p: string; c?: string };
+const SWEEP_ROOT = /^(ver|(user|org)_[A-Za-z0-9]+)\/$/;
+const encodePos = (pos: SweepPos) => btoa(JSON.stringify(pos)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const decodePos = (c: string): SweepPos | null => {
+  try {
+    const pos = JSON.parse(atob(c.replace(/-/g, "+").replace(/_/g, "/"))) as SweepPos;
+    return typeof pos.p === "string" && SWEEP_ROOT.test(pos.p) ? pos : null;
+  } catch {
+    return null;
+  }
+};
+
+/** The first top-level folder holding versions that sorts after `after` (or the first of all). */
+async function nextRoot(store: BlobStore, after?: string): Promise<string | null> {
+  // "<name>0" sorts after every "<name>/…" object and before the next folder.
+  let startAfter = after ? after.slice(0, -1) + "0" : undefined;
+  for (;;) {
+    const page = await store.listPrefixes("", { startAfter }, 100);
+    const found = page.prefixes.find((p) => SWEEP_ROOT.test(p));
+    if (found) return found;
+    if (!page.cursor || page.prefixes.length === 0) return null;
+    startAfter = page.prefixes[page.prefixes.length - 1].slice(0, -1) + "0";
+  }
+}
+
+/** One page of full keys with versions, across every namespace, and the cursor for the next. */
+async function sweepPage(store: BlobStore, cursor: string | undefined, limit: number) {
+  let pos = cursor ? decodePos(cursor) : null;
+  if (cursor && !pos) throw new BadCursor();
+  if (!pos) {
+    const first = await nextRoot(store);
+    if (!first) return { keys: [] as string[], cursor: null };
+    pos = { p: first };
+  }
+  const ns = pos.p === VERSION_PREFIX ? "" : pos.p.slice(0, -1);
+  const dir = `${nsDir(ns)}${VERSION_PREFIX}`;
+  const page = await store.listPrefixes(dir, { cursor: pos.c }, limit);
+  const keys = page.prefixes.map((p) => joinKey(ns, p.slice(dir.length, -1)));
+  let next: SweepPos | null = page.cursor ? { p: pos.p, c: page.cursor } : null;
+  if (!next) {
+    const root = await nextRoot(store, pos.p);
+    next = root ? { p: root } : null;
+  }
+  return { keys, cursor: next ? encodePos(next) : null };
+}
+
+class BadCursor extends Error {}
+
+/** GET /usage: a Clerk user's or organization's storage used and limit, in bytes. */
+async function handleUsage(req: Request, env: KiwiEnv, caller: Caller): Promise<Response> {
+  if (req.method !== "GET") return text(405, "method not allowed", { Allow: "GET" });
+  if (!caller.subject) return text(404, "usage is tracked for Clerk API keys only");
+  const [{ used }, limit] = await Promise.all([env.USAGE.getByName(caller.subject).usage(), storageLimit(env, caller.subject)]);
+  return json({ subject: caller.subject, used, limit });
+}
+
 /**
  * POST /admin/rekey?mode=rewrap|reencrypt&profile=default&cursor=…&limit=20
  *
@@ -181,8 +283,9 @@ async function handleRekey(req: Request, env: KiwiEnv, url: URL): Promise<Respon
   if (!profileNames(env).includes(profile)) return text(400, `unknown profile: ${profile}`);
   const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 20, 1), 100);
   const cursor = url.searchParams.get("cursor") || undefined;
+  if (cursor && !decodePos(cursor)) return text(400, "invalid cursor");
 
-  const page = await blobStore(env, profile).listVersionKeys(cursor, limit);
+  const page = await sweepPage(blobStore(env, profile), cursor, limit);
   const totals: RekeyResult = { versions: 0, rewrapped: 0, reencrypted: 0, skipped: 0, needsReencrypt: 0 };
   const errors: Array<{ key: string; error: string }> = [];
   const queue = [...page.keys];
@@ -208,13 +311,13 @@ async function handleRekey(req: Request, env: KiwiEnv, url: URL): Promise<Respon
   return Response.json({ mode, profile, keys: page.keys.length, ...totals, errors, cursor: page.cursor });
 }
 
-async function handleList(env: KiwiEnv, url: URL): Promise<Response> {
+async function handleList(env: KiwiEnv, url: URL, caller: Caller): Promise<Response> {
   const prefix = url.searchParams.get("prefix") ?? "";
   const cursor = url.searchParams.get("cursor") ?? undefined;
   const rawLimit = Number(url.searchParams.get("limit") ?? 1000);
   const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(Math.floor(rawLimit), 1000) : 1000;
 
-  const page = await blobStore(env).listMarkers(prefix, cursor, limit);
+  const page = await blobStore(env).listMarkers(prefix, cursor, limit, caller.ns);
   return json({
     keys: page.markers.map((m) => ({
       Key: m.key,
@@ -255,27 +358,30 @@ export default {
         return await handleRekey(req, env, url);
       }
 
-      if (path === "/kv" || path === "/kv/" || path.startsWith("/kv/")) {
-        const auth = authorize(req, env);
-        if (auth === "unconfigured") {
-          console.error("kiwi: refusing /kv requests: set the AUTH_TOKEN secret, or ALLOW_ANONYMOUS=true for an open store");
-          return text(503, "kiwi is not configured: set AUTH_TOKEN (or ALLOW_ANONYMOUS=true)");
-        }
-        if (auth === "denied") {
-          return text(401, "unauthorized", { "WWW-Authenticate": 'Bearer realm="kiwi"' });
-        }
+      if (path === "/kv" || path === "/kv/" || path.startsWith("/kv/") || path === "/usage") {
+        const caller = await authenticate(req, env);
+        if (caller instanceof Response) return caller;
+        if (path === "/usage") return await handleUsage(req, env, caller);
         const rest = path.slice("/kv/".length);
         if (rest === "") {
           if (req.method !== "GET") return text(405, "method not allowed", { Allow: "GET" });
-          return await handleList(env, url);
+          return await handleList(env, url, caller);
         }
         const [rawKey, sub, ...extra] = rest.split("/");
         if (extra.length > 0) return text(404, "not found");
-        return await handleKey(req, env, url, rawKey, sub);
+        return await handleKey(req, env, url, rawKey, sub, caller);
       }
 
       return text(404, "not found");
     } catch (err) {
+      if (err instanceof ClerkUnavailable) {
+        console.error("kiwi:", err.message);
+        return text(503, "authentication service unavailable, try again", { "Retry-After": "5" });
+      }
+      if (err instanceof BadLimit) {
+        console.error("kiwi:", err.message);
+        return text(500, "this account's storage limit is misconfigured");
+      }
       console.error("kiwi: request failed:", err);
       return text(500, "internal error");
     }

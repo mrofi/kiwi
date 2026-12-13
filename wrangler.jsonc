@@ -13,9 +13,16 @@
   // One Durable Object per key: serializes writes, holds the version index
   // in SQLite and the latest value in memory.
   "durable_objects": {
-    "bindings": [{ "name": "KEYS", "class_name": "KeyObject" }]
+    "bindings": [
+      { "name": "KEYS", "class_name": "KeyObject" },
+      // Storage used per Clerk user or organization (see src/usage.ts).
+      { "name": "USAGE", "class_name": "UsageObject" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["KeyObject"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["KeyObject"] },
+    { "tag": "v2", "new_sqlite_classes": ["UsageObject"] }
+  ],
 
   "vars": {
     "STORAGE_BACKEND": "r2",

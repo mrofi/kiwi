@@ -5,7 +5,7 @@ import { dekAad, encryptionOn, type Keyring, keyring, newDek, unwrapDek, wrapDek
 import { decryptStream, encryptStream, maxPlainForCipher, streamCipherSize } from "./stream-crypto";
 import { newVersionId } from "./ids";
 import { createTable, migrate } from "./schema";
-import { blobStore, DEFAULT_PROFILE, versionPath } from "./storage";
+import { blobStore, DEFAULT_PROFILE, splitKey, versionPath } from "./storage";
 
 export interface EntryMeta {
   versionId: string;
@@ -74,13 +74,17 @@ export interface PutOptions {
    * STORAGE_ROUTES). Ignored once the key has a home.
    */
   profile?: string;
+  /** For a Clerk namespace's key: the subject's storage limit in bytes; null or absent = none. */
+  storageLimit?: number | null;
 }
 
 export type PutResult =
   | { ok: true; entry: EntryMeta }
   | { ok: false; reason: "precondition"; current: EntryMeta | null }
   /** The key's storage backend can't take an object this large; `limit` is the largest value it can. */
-  | { ok: false; reason: "too-large"; limit: number };
+  | { ok: false; reason: "too-large"; limit: number }
+  /** The namespace's storage limit would be exceeded. */
+  | { ok: false; reason: "quota"; used: number; limit: number };
 
 type Row = {
   seq: number;
@@ -201,7 +205,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
   /** Deletes blobs, each from the profile its version was written to. */
   private async deleteVersionBlobs(
     key: string,
-    rows: Array<{ version_id: string; storage_profile: string; blob_gen: number }>,
+    rows: Array<{ version_id: string; storage_profile: string; blob_gen: number; size: number }>,
   ) {
     const byProfile = new Map<string, string[]>();
     for (const r of rows) {
@@ -210,6 +214,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       byProfile.set(r.storage_profile, list);
     }
     for (const [profile, paths] of byProfile) await blobStore(this.env, profile).deleteBlobs(paths);
+    // These versions no longer count towards the namespace's storage.
+    await this.usageFor(key)?.credit(rows.reduce((n, r) => n + r.size, 0));
   }
 
   /** The master keys; throws when a version is encrypted but none is configured. */
@@ -299,28 +305,62 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     return this.serialize(async () => {
       const refused = this.precondition(opts);
       if (refused) return refused;
-
-      const versionId = newVersionId();
-      const ring = keyring(this.env);
-      const sealed = ring ? await this.sealDek(await ring, key, versionId) : null;
-      const stored = sealed ? await encrypt(await importDek(sealed.dek), value) : value;
-      const profile = this.home(opts.profile);
-      const { etag } = await blobStore(this.env, profile).putBlob(versionPath(key, versionId), stored);
-
-      const result = await this.commit(key, {
-        version_id: versionId,
-        etag,
-        size: value.byteLength,
-        content_type: opts.contentType ?? null,
-        updated_at: Date.now(),
-        deleted: 0,
-        storage_profile: profile,
-        enc: sealed ? "env-gcm" : "plain",
-        dek: sealed ? sealed.wrapped.buffer : null,
-      });
-      this.hot = value.byteLength <= settings(this.env).cacheMaxValueSize ? { versionId, value } : null;
-      return result;
+      return this.withQuota(key, value.byteLength, opts, () => this.writeBuffered(key, value, opts));
     });
+  }
+
+  private async writeBuffered(key: string, value: ArrayBuffer, opts: PutOptions): Promise<PutResult> {
+    const versionId = newVersionId();
+    const ring = keyring(this.env);
+    const sealed = ring ? await this.sealDek(await ring, key, versionId) : null;
+    const stored = sealed ? await encrypt(await importDek(sealed.dek), value) : value;
+    const profile = this.home(opts.profile);
+    const { etag } = await blobStore(this.env, profile).putBlob(versionPath(key, versionId), stored);
+
+    const result = await this.commit(key, {
+      version_id: versionId,
+      etag,
+      size: value.byteLength,
+      content_type: opts.contentType ?? null,
+      updated_at: Date.now(),
+      deleted: 0,
+      storage_profile: profile,
+      enc: sealed ? "env-gcm" : "plain",
+      dek: sealed ? sealed.wrapped.buffer : null,
+    });
+    this.hot = value.byteLength <= settings(this.env).cacheMaxValueSize ? { versionId, value } : null;
+    return result;
+  }
+
+  /** The usage counter of the key's Clerk namespace, or null in the shared namespace. */
+  private usageFor(key: string) {
+    const { ns } = splitKey(key);
+    return ns && this.env.USAGE ? this.env.USAGE.getByName(ns) : null;
+  }
+
+  /**
+   * Runs a write within its namespace's storage limit: reserves the bytes
+   * first, then commits them if the write succeeded or releases them if not.
+   */
+  private async withQuota(key: string, bytes: number, opts: PutOptions, write: () => Promise<PutResult>): Promise<PutResult> {
+    const usage = this.usageFor(key);
+    if (!usage) return write();
+    const r = await usage.reserve(bytes, opts.storageLimit ?? null);
+    if (!r.ok) return { ok: false, reason: "quota", used: r.used, limit: r.limit };
+    let result: PutResult;
+    try {
+      result = await write();
+    } catch (err) {
+      await usage.release(bytes).catch(() => {});
+      throw err;
+    }
+    try {
+      await (result.ok ? usage.commit(bytes) : usage.release(bytes));
+    } catch (err) {
+      // The write itself succeeded; a missed commit only under-counts.
+      console.error("kiwi: updating storage usage failed:", err);
+    }
+    return result;
   }
 
   /**
@@ -336,40 +376,45 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         await body.cancel().catch(() => {});
         return refused;
       }
+      const result = await this.withQuota(key, size, opts, () => this.writeStream(key, body, size, opts));
+      if (!result.ok && result.reason === "quota") await body.cancel().catch(() => {}); // refused before reading it
+      return result;
+    });
+  }
 
-      const versionId = newVersionId();
-      const encrypted = encryptionOn(this.env);
-      const storedSize = encrypted ? streamCipherSize(size) : size;
-      const profile = this.home(opts.profile);
-      const store = blobStore(this.env, profile);
+  private async writeStream(key: string, body: ReadableStream<Uint8Array>, size: number, opts: PutOptions): Promise<PutResult> {
+    const versionId = newVersionId();
+    const encrypted = encryptionOn(this.env);
+    const storedSize = encrypted ? streamCipherSize(size) : size;
+    const profile = this.home(opts.profile);
+    const store = blobStore(this.env, profile);
 
-      // Refuse before reading a byte, rather than failing after the upload.
-      if (store.maxPutSize !== undefined && storedSize > store.maxPutSize) {
-        await body.cancel().catch(() => {});
-        return { ok: false, reason: "too-large", limit: encrypted ? maxPlainForCipher(store.maxPutSize) : store.maxPutSize };
-      }
+    // Refuse before reading a byte, rather than failing after the upload.
+    if (store.maxPutSize !== undefined && storedSize > store.maxPutSize) {
+      await body.cancel().catch(() => {});
+      return { ok: false, reason: "too-large", limit: encrypted ? maxPlainForCipher(store.maxPutSize) : store.maxPutSize };
+    }
 
-      const ring = keyring(this.env);
-      const sealed = ring ? await this.sealDek(await ring, key, versionId) : null;
-      const source = sealed ? body.pipeThrough(await encryptStream(sealed.dek, size)) : body;
-      const fixed = new FixedLengthStream(storedSize);
-      const [{ etag }] = await Promise.all([
-        store.putBlobStream(versionPath(key, versionId), fixed.readable, storedSize),
-        source.pipeTo(fixed.writable),
-      ]);
+    const ring = keyring(this.env);
+    const sealed = ring ? await this.sealDek(await ring, key, versionId) : null;
+    const source = sealed ? body.pipeThrough(await encryptStream(sealed.dek, size)) : body;
+    const fixed = new FixedLengthStream(storedSize);
+    const [{ etag }] = await Promise.all([
+      store.putBlobStream(versionPath(key, versionId), fixed.readable, storedSize),
+      source.pipeTo(fixed.writable),
+    ]);
 
-      this.hot = null; // streamed values are never cached, and the cached one is no longer latest
-      return this.commit(key, {
-        version_id: versionId,
-        etag,
-        size,
-        content_type: opts.contentType ?? null,
-        updated_at: Date.now(),
-        deleted: 0,
-        storage_profile: profile,
-        enc: sealed ? "env-stream" : "plain",
-        dek: sealed ? sealed.wrapped.buffer : null,
-      });
+    this.hot = null; // streamed values are never cached, and the cached one is no longer latest
+    return this.commit(key, {
+      version_id: versionId,
+      etag,
+      size,
+      content_type: opts.contentType ?? null,
+      updated_at: Date.now(),
+      deleted: 0,
+      storage_profile: profile,
+      enc: sealed ? "env-stream" : "plain",
+      dek: sealed ? sealed.wrapped.buffer : null,
     });
   }
 
@@ -582,8 +627,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       await this.deleteVersionBlobs(
         key,
         this.sql
-          .exec<{ version_id: string; storage_profile: string; blob_gen: number }>(
-            "SELECT version_id, storage_profile, blob_gen FROM versions WHERE deleted = 0",
+          .exec<{ version_id: string; storage_profile: string; blob_gen: number; size: number }>(
+            "SELECT version_id, storage_profile, blob_gen, size FROM versions WHERE deleted = 0",
           )
           .toArray(),
       );
@@ -608,8 +653,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
   /** Keeps the newest maxVersions entries (delete markers included) and drops the rest. */
   private async prune(key: string, maxVersions: number): Promise<void> {
     const old = this.sql
-      .exec<{ seq: number; version_id: string; deleted: number; storage_profile: string; blob_gen: number }>(
-        "SELECT seq, version_id, deleted, storage_profile, blob_gen FROM versions ORDER BY seq DESC LIMIT -1 OFFSET ?",
+      .exec<{ seq: number; version_id: string; deleted: number; storage_profile: string; blob_gen: number; size: number }>(
+        "SELECT seq, version_id, deleted, storage_profile, blob_gen, size FROM versions ORDER BY seq DESC LIMIT -1 OFFSET ?",
         maxVersions,
       )
       .toArray();
