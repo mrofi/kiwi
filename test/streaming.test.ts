@@ -13,7 +13,7 @@ const pattern = (size: number, seed = 1) => {
 };
 const equal = (a: Uint8Array, b: Uint8Array) => a.byteLength === b.byteLength && a.every((v, i) => v === b[i]);
 
-describe("streaming large values (STREAM_THRESHOLD = 1 MiB)", () => {
+describe("streaming large values (STREAM_THRESHOLD = 256 KiB)", () => {
   it("streams a 3 MiB value in and out, with Content-Length", async () => {
     const key = fresh();
     const data = pattern(3 * MiB);

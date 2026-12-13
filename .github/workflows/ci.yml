@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   test:
-    name: Typecheck and test (R2 and MinIO)
+    name: Typecheck and test (R2 and S3)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -32,5 +32,5 @@ jobs:
       - run: pnpm run typecheck
       - name: Tests against R2 (local simulation)
         run: pnpm test
-      - name: Tests against an S3-compatible backend (MinIO)
+      - name: Tests against an S3-compatible backend (Versity Gateway)
         run: pnpm run test:s3

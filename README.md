@@ -72,12 +72,12 @@ Every request for a key is routed to that key's Durable Object, so:
   created there and its bytes stay in that region's bucket. See
   [Regions](#regions).
 - **Large values stream** (`STREAM_THRESHOLD`, `MAX_VALUE_SIZE`). Values
-  over 1 MiB flow from the client through the Durable Object to storage,
+  over 256 KiB flow from the client through the Durable Object to storage,
   and back, without being held in memory. The Worker spends almost no CPU
   on them, and they can go up to 100 MB by default, past the 32 MiB limit
   of Workers RPC. See [Large values](#large-values).
-- **Optional encryption at rest** (`ENCRYPTION_KEY`). Small values are
-  encrypted with AES-256-GCM, stored as `nonce‖ciphertext‖tag`. This is
+- **Optional encryption at rest** (`ENCRYPTION_KEY`). Values up to
+  `STREAM_THRESHOLD` are encrypted with AES-256-GCM, stored as `nonce‖ciphertext‖tag`. This is
   byte-compatible with the Go `EncryptedS3Store`. Streamed values use a
   chunked AES-256-GCM format, so they can be encrypted without being
   buffered.
@@ -120,7 +120,7 @@ curl -H "$AUTH"        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 |---|---|---|---|
 | `MAX_VERSIONS` | var | `10` | Most versions kept per key, delete markers included |
 | `MAX_VALUE_SIZE` | var | `104857600` (100 MB) | Largest value allowed, in bytes. Larger bodies get `413`. Your Cloudflare plan's request-body limit also applies (100 MB on Free and Pro) |
-| `STREAM_THRESHOLD` | var | `1048576` (1 MiB) | Values larger than this stream instead of being buffered. At most 31 MiB |
+| `STREAM_THRESHOLD` | var | `262144` (256 KiB) | Values larger than this stream instead of being buffered. At most 31 MiB. Measured in production, a buffered 1 MiB write used 8 ms of Worker CPU, close to the free plan's 10 ms, while a streamed value of any size used 1–5 ms |
 | `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from storage. Capped at `STREAM_THRESHOLD` |
 | `DELETED_KEY_RETENTION_DAYS` | var | `30` | Days a deleted key keeps its history before it is purged. `never` keeps it forever |
 | `LOCATION_HINT` | var | *(empty)* | Region where a key's Durable Object is created on first use: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. Empty means near the first request. Unknown values are logged and ignored |
@@ -130,7 +130,7 @@ curl -H "$AUTH"        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 
 ## Large values
 
-A `PUT` whose `Content-Length` is over `STREAM_THRESHOLD` (1 MiB by default)
+A `PUT` whose `Content-Length` is over `STREAM_THRESHOLD` (256 KiB by default)
 is never buffered. The Worker passes the request body to the key's Durable
 Object as a stream, and the object pipes it to R2 or S3 at a fixed length.
 A `GET` of such a version streams back the same way, with its
@@ -366,25 +366,29 @@ How to read these:
 
 ### Large (streamed) values
 
-Values over `STREAM_THRESHOLD` (1 MiB) stream rather than being buffered.
+Values over `STREAM_THRESHOLD` (256 KiB) stream rather than being buffered.
 Storage operations cost the same as for small values: 2 R2 writes per
 `PUT`, one R2 read per `GET`. Values over 256 KiB were never held in the
 memory cache, so streaming doesn't add R2 reads either. Three costs
 change:
 
-- **Durable Object time depends on the client's connection speed.** The
-  key's Durable Object is busy for the whole upload or download, and it is
-  billed for that time at 128 MB: seconds × 0.125 GB-s.
+- **Durable Object time.** The key's Durable Object is billed for the
+  time it's busy, at 128 MB: seconds × 0.125 GB-s.
+  - **Uploads** don't depend on the client's speed: Cloudflare's edge
+    receives the whole request before the Worker runs. The object is busy
+    only while sending to storage. Measured with IDrive e2: about 0.2 s for
+    10 MiB and 5.4 s for 100 MiB (0.7 GB-s).
+  - **Downloads** last as long as the client takes to receive them.
 
-  | Transfer | At 50 Mbps | At 10 Mbps |
+  | Download | At 50 Mbps | At 10 Mbps |
   |---|---|---|
   | 10 MB | 1.6 s → 0.2 GB-s | 8 s → 1 GB-s |
   | 100 MB | 16 s → 2 GB-s | 80 s → 10 GB-s |
 
   The paid plan includes 400,000 GB-s a month. That's about 200,000
-  transfers of 100 MB at 50 Mbps. After that it's $12.50 per million
-  GB-s, about $0.000125 for a 100 MB transfer at 10 Mbps. The free plan
-  includes 13,000 GB-s a day, about 6,500 transfers of 100 MB at 50 Mbps.
+  downloads of 100 MB at 50 Mbps. After that it's $12.50 per million
+  GB-s, about $0.000125 for a 100 MB download at 10 Mbps. The free plan
+  includes 13,000 GB-s a day, about 6,500 downloads of 100 MB at 50 Mbps.
 - **Storage is multiplied by the versions kept.** A 100 MB value with
   `MAX_VERSIONS=10` can hold 1 GB. Lower `MAX_VERSIONS` for keys that
   store large files.

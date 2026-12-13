@@ -30,7 +30,9 @@
     // without being buffered (the client must send Content-Length); the
     // request-body limit of your Cloudflare plan applies (100 MB on Free/Pro).
     "MAX_VALUE_SIZE": "104857600",
-    "STREAM_THRESHOLD": "1048576",
+    // Values over this stream instead of being buffered. 256 KiB keeps a
+    // buffered write well inside the free plan's 10 ms of Worker CPU.
+    "STREAM_THRESHOLD": "262144",
     "CACHE_MAX_VALUE_SIZE": "262144",
     // Days a deleted key keeps its history (readable by ?version=) before an
     // alarm purges it and frees its storage. "never" keeps it forever.

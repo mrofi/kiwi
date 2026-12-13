@@ -14,7 +14,7 @@ export type KiwiEnv = Omit<Env, "BUCKET"> & {
   S3_SESSION_TOKEN?: string;
   /** Bearer token required on /kv routes; unset disables the check. */
   AUTH_TOKEN?: string;
-  /** Optional var: bytes above which values stream (default 1 MiB, max 31 MiB). */
+  /** Optional var: bytes above which values stream (default 256 KiB, max 31 MiB). */
   STREAM_THRESHOLD?: string;
   /** "true" serves /kv without a token when AUTH_TOKEN is unset. Off by default. */
   ALLOW_ANONYMOUS?: string;
@@ -78,7 +78,7 @@ function retention(raw: unknown): number | null {
 export const RPC_MAX_BUFFERED = 31 * 1024 * 1024;
 
 export function settings(env: KiwiEnv): Settings {
-  const streamThreshold = Math.min(int(env.STREAM_THRESHOLD, 1024 * 1024), RPC_MAX_BUFFERED);
+  const streamThreshold = Math.min(int(env.STREAM_THRESHOLD, 256 * 1024), RPC_MAX_BUFFERED);
   return {
     maxVersions: Math.max(1, int(env.MAX_VERSIONS, 10)),
     maxValueSize: int(env.MAX_VALUE_SIZE, 100 * 1024 * 1024),
