@@ -243,7 +243,12 @@ describe("reencrypt", () => {
       throw new Error("bucket unavailable");
     };
     try {
-      await expect(stubFor(key).rekey(key, "reencrypt")).rejects.toThrow(/deleting its earlier copies failed/);
+      // Captured by hand: expect().rejects on an RPC promise leaves a second, unhandled rejection.
+      const err = await stubFor(key).rekey(key, "reencrypt").then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(String(err)).toMatch(/deleting its earlier copies failed/);
     } finally {
       store.deleteBlobs = original;
     }
