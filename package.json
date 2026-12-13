@@ -20,5 +20,6 @@
   },
   "dependencies": {
     "aws4fetch": "^1.0.20"
-  }
+  },
+  "packageManager": "pnpm@10.12.1"
 }
