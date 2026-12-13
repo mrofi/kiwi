@@ -16,8 +16,12 @@ export type KiwiEnv = Omit<Env, "BUCKET"> & {
   AUTH_TOKEN?: string;
   /** Base64 32-byte key; set enables AES-256-GCM at-rest encryption. */
   ENCRYPTION_KEY?: string;
-  /** Optional var; see LOCATION_HINTS. */
+  /** Optional var; see LOCATION_HINTS. Location hint of the default profile. */
   LOCATION_HINT?: string;
+  /** JSON (object or string): named storage profiles; see storage/index.ts. */
+  STORAGE_PROFILES?: unknown;
+  /** JSON (array or string): rules that pick a new key's profile. */
+  STORAGE_ROUTES?: unknown;
 };
 
 export interface Settings {
@@ -26,8 +30,6 @@ export interface Settings {
   cacheMaxValueSize: number;
   /** How long a deleted key keeps its history before it is purged; null = forever. */
   deletedRetentionMs: number | null;
-  /** Region a key's Durable Object is created in, on its first use; undefined = near that first request. */
-  locationHint: DurableObjectLocationHint | undefined;
 }
 
 export const LOCATION_HINTS: readonly DurableObjectLocationHint[] = [
@@ -67,6 +69,5 @@ export function settings(env: KiwiEnv): Settings {
     maxValueSize: int(env.MAX_VALUE_SIZE, 10 * 1024 * 1024),
     cacheMaxValueSize: int(env.CACHE_MAX_VALUE_SIZE, 256 * 1024),
     deletedRetentionMs: retention(env.DELETED_KEY_RETENTION_DAYS),
-    locationHint: locationHint(env.LOCATION_HINT),
   };
 }

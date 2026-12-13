@@ -1,6 +1,6 @@
 import { type KiwiEnv, settings } from "./config";
 import type { EntryMeta, KeyObject } from "./key-object";
-import { blobStore } from "./storage";
+import { blobStore, profileLocationHint, profileNames, routeFor } from "./storage";
 import { validateKey } from "./validate";
 
 export { KeyObject } from "./key-object";
@@ -15,6 +15,7 @@ function entryHeaders(e: EntryMeta): Headers {
     "X-Version-Id": e.versionId,
     "X-ETag": e.etag,
     "X-Updated-At": new Date(e.updatedAt).toISOString(),
+    "X-Storage-Profile": e.profile,
     ETag: `"${e.versionId}"`,
   });
   if (e.contentType) h.set("Content-Type", e.contentType);
@@ -70,9 +71,12 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
   const invalid = validateKey(key);
   if (invalid) return text(400, invalid);
 
-  // The hint only matters the first time a key's object is created; after
-  // that the object stays where it is and the hint is ignored.
-  const hint = settings(env).locationHint;
+  // The profile a new key would be homed in, from its prefix and where the
+  // request comes from. Both the location hint and the profile only take
+  // effect when the key is new; an existing key keeps its object and bucket.
+  const cf = req.cf as { country?: string; continent?: string } | undefined;
+  const profile = routeFor(env, key, { country: cf?.country, continent: cf?.continent });
+  const hint = profileLocationHint(env, profile);
   const stub = env.KEYS.getByName(key, hint ? { locationHint: hint } : undefined) as DurableObjectStub<KeyObject>;
 
   if (sub === "versions") {
@@ -105,6 +109,7 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
         ifMatch: ifMatch ? unquote(ifMatch) : undefined,
         ifNoneMatch: req.headers.get("If-None-Match")?.trim() === "*",
         contentType: req.headers.get("Content-Type"),
+        profile,
       });
       if (!result.ok) {
         return text(412, "precondition failed", result.current ? { "X-Version-Id": result.current.versionId } : undefined);
@@ -147,7 +152,8 @@ export default {
       if (path === "/healthz") return new Response(null, { status: 200 });
       if (path === "/readyz") {
         try {
-          await blobStore(env).ping();
+          // Every region must be reachable: a key homed in one that isn't would fail.
+          await Promise.all(profileNames(env).map((p) => blobStore(env, p).ping()));
           return new Response(null, { status: 200 });
         } catch (err) {
           console.error("kiwi: readyz check failed:", err); // details stay in the log, not the response

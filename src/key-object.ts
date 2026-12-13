@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { type KiwiEnv, settings } from "./config";
 import { decrypt, encrypt, importKey } from "./crypto";
 import { newVersionId } from "./ids";
-import { type BlobStore, blobStore, versionPath } from "./storage";
+import { blobStore, DEFAULT_PROFILE, versionPath } from "./storage";
 
 export interface EntryMeta {
   versionId: string;
@@ -10,6 +10,8 @@ export interface EntryMeta {
   size: number;
   contentType: string | null;
   updatedAt: number; // epoch ms
+  /** Storage profile (region) holding this version's bytes. */
+  profile: string;
 }
 
 export interface Entry extends EntryMeta {
@@ -23,6 +25,8 @@ export interface ObjectVersion {
   LastModified: string;
   IsDeleteMarker: boolean;
   Size: number;
+  /** Kiwi addition: the storage profile holding this version. */
+  Profile: string;
 }
 
 export interface PutOptions {
@@ -31,6 +35,11 @@ export interface PutOptions {
   /** Write only if the key has no live value (create-only). */
   ifNoneMatch?: boolean;
   contentType?: string | null;
+  /**
+   * Profile to home the key in if this is its first write (from
+   * STORAGE_ROUTES). Ignored once the key has a home.
+   */
+  profile?: string;
 }
 
 export type PutResult = { ok: true; entry: EntryMeta } | { ok: false; reason: "precondition"; current: EntryMeta | null };
@@ -42,6 +51,7 @@ type Row = {
   content_type: string | null;
   updated_at: number;
   deleted: number;
+  storage_profile: string;
 };
 
 const toMeta = (r: Row): EntryMeta => ({
@@ -50,6 +60,7 @@ const toMeta = (r: Row): EntryMeta => ({
   size: r.size,
   contentType: r.content_type,
   updatedAt: r.updated_at,
+  profile: r.storage_profile,
 });
 
 /**
@@ -93,7 +104,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         size         INTEGER NOT NULL,
         content_type TEXT,
         updated_at   INTEGER NOT NULL,
-        deleted      INTEGER NOT NULL DEFAULT 0
+        deleted      INTEGER NOT NULL DEFAULT 0,
+        storage_profile TEXT NOT NULL DEFAULT 'default'
       )`);
     this.hasTable = true;
   }
@@ -114,8 +126,25 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     return r && !r.deleted ? r : null;
   }
 
-  private get store(): BlobStore {
-    return blobStore(this.env);
+  /** Listing markers live in the default profile, so one list call covers every region. */
+  private get markers() {
+    return blobStore(this.env, DEFAULT_PROFILE);
+  }
+
+  /** The key's home profile: set by its first write, then fixed until the key is purged. */
+  private home(requested?: string): string {
+    return this.latest()?.storage_profile ?? requested ?? DEFAULT_PROFILE;
+  }
+
+  /** Deletes blobs, each from the profile its version was written to. */
+  private async deleteVersionBlobs(key: string, rows: Array<{ version_id: string; storage_profile: string }>) {
+    const byProfile = new Map<string, string[]>();
+    for (const r of rows) {
+      const list = byProfile.get(r.storage_profile) ?? [];
+      list.push(versionPath(key, r.version_id));
+      byProfile.set(r.storage_profile, list);
+    }
+    for (const [profile, paths] of byProfile) await blobStore(this.env, profile).deleteBlobs(paths);
   }
 
   private async cipherKey(): Promise<CryptoKey | null> {
@@ -134,7 +163,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       const versionId = newVersionId();
       const ck = await this.cipherKey();
       const stored = ck ? await encrypt(ck, value) : value;
-      const { etag } = await this.store.putBlob(versionPath(key, versionId), stored);
+      const profile = this.home(opts.profile);
+      const { etag } = await blobStore(this.env, profile).putBlob(versionPath(key, versionId), stored);
 
       this.ensureTable();
       const row: Row = {
@@ -144,17 +174,18 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         content_type: opts.contentType ?? null,
         updated_at: Date.now(),
         deleted: 0,
+        storage_profile: profile,
       };
       this.sql.exec(
-        "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted) VALUES (?, ?, ?, ?, ?, 0)",
-        row.version_id, row.etag, row.size, row.content_type, row.updated_at,
+        "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted, storage_profile) VALUES (?, ?, ?, ?, ?, 0, ?)",
+        row.version_id, row.etag, row.size, row.content_type, row.updated_at, row.storage_profile,
       );
       this.hot = value.byteLength <= cfg.cacheMaxValueSize ? { versionId, value } : null;
 
       // The write is committed once the row exists; the marker and pruning
       // are housekeeping, so their failure must not turn a success into a 500.
       await this.housekeep(
-        () => this.store.putMarker({ key, versionId, size: row.size, updatedAt: row.updated_at }),
+        () => this.markers.putMarker({ key, versionId, size: row.size, updatedAt: row.updated_at }),
         () => this.prune(key, cfg.maxVersions),
       );
       return { ok: true, entry: toMeta(row) };
@@ -172,7 +203,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
 
     if (this.hot?.versionId === row.version_id) return { ...toMeta(row), value: this.hot.value };
 
-    let value = await this.store.getBlob(versionPath(key, row.version_id));
+    let value = await blobStore(this.env, row.storage_profile).getBlob(versionPath(key, row.version_id));
     // Pruned between the index read and the fetch; the caller sees "gone".
     if (!value) return null;
     const ck = await this.cipherKey();
@@ -202,6 +233,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         LastModified: new Date(r.updated_at).toISOString(),
         IsDeleteMarker: !!r.deleted,
         Size: r.size,
+        Profile: r.storage_profile,
       }));
   }
 
@@ -215,8 +247,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       if (!this.live()) return false;
       const now = Date.now();
       this.sql.exec(
-        "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted) VALUES (?, '', 0, NULL, ?, 1)",
-        newVersionId(), now,
+        "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted, storage_profile) VALUES (?, '', 0, NULL, ?, 1, ?)",
+        newVersionId(), now, this.home(),
       );
       this.hot = null;
       const retention = settings(this.env).deletedRetentionMs;
@@ -227,7 +259,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         await this.ctx.storage.setAlarm(now + retention);
       }
       await this.housekeep(
-        () => this.store.deleteMarker(key),
+        () => this.markers.deleteMarker(key),
         () => this.prune(key, settings(this.env).maxVersions),
       );
       return true;
@@ -249,12 +281,15 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       const key = this.ctx.storage.kv.get<string>("key");
       if (key === undefined) return;
 
-      const blobs = this.sql
-        .exec<{ version_id: string }>("SELECT version_id FROM versions WHERE deleted = 0")
-        .toArray()
-        .map((r) => versionPath(key, r.version_id));
-      await this.store.deleteBlobs(blobs);
-      await this.store.deleteMarker(key); // in case the delete's own removal failed
+      await this.deleteVersionBlobs(
+        key,
+        this.sql
+          .exec<{ version_id: string; storage_profile: string }>(
+            "SELECT version_id, storage_profile FROM versions WHERE deleted = 0",
+          )
+          .toArray(),
+      );
+      await this.markers.deleteMarker(key); // in case the delete's own removal failed
 
       await this.ctx.storage.deleteAll();
       this.hasTable = false;
@@ -275,13 +310,13 @@ export class KeyObject extends DurableObject<KiwiEnv> {
   /** Keeps the newest maxVersions entries (delete markers included) and drops the rest. */
   private async prune(key: string, maxVersions: number): Promise<void> {
     const old = this.sql
-      .exec<{ seq: number; version_id: string; deleted: number }>(
-        "SELECT seq, version_id, deleted FROM versions ORDER BY seq DESC LIMIT -1 OFFSET ?",
+      .exec<{ seq: number; version_id: string; deleted: number; storage_profile: string }>(
+        "SELECT seq, version_id, deleted, storage_profile FROM versions ORDER BY seq DESC LIMIT -1 OFFSET ?",
         maxVersions,
       )
       .toArray();
     if (old.length === 0) return;
-    await this.store.deleteBlobs(old.filter((r) => !r.deleted).map((r) => versionPath(key, r.version_id)));
+    await this.deleteVersionBlobs(key, old.filter((r) => !r.deleted));
     this.sql.exec("DELETE FROM versions WHERE seq <= ?", old[0].seq);
   }
 }

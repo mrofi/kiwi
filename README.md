@@ -56,6 +56,11 @@ Every request for a key is routed to that key's Durable Object, so:
   default), or any S3-compatible service: AWS S3, DigitalOcean Spaces,
   MinIO, IDrive e2, Backblaze B2, Wasabi, and others. See
   [Storage backends](#storage-backends).
+- **Regions** (`STORAGE_PROFILES`, `STORAGE_ROUTES`). A new key is homed
+  in a region chosen by its prefix or the sender's country, for example
+  Indonesia on AWS Jakarta and everything else on R2. Its Durable Object is
+  created there and its bytes stay in that region's bucket. See
+  [Regions](#regions).
 - **Optional encryption at rest** (`ENCRYPTION_KEY`). Values are encrypted
   with AES-256-GCM, stored as `nonce‖ciphertext‖tag`. This is
   byte-compatible with the Go `EncryptedS3Store`.
@@ -145,6 +150,75 @@ How the S3 backend differs from R2:
 - **Switching backends doesn't move data.** Kiwi keeps its version list in
   Durable Objects, but the bytes stay in the old bucket. Copy `ver/` across
   before switching. The `kv/` markers are rebuilt on each key's next write.
+
+## Regions
+
+Named storage profiles plus routing rules. A key gets its home profile on
+its **first write**:
+
+1. The Worker takes the first route in `STORAGE_ROUTES` whose conditions
+   all match. A condition is the key's prefix, the sender's country
+   (`request.cf.country`) or the sender's continent. If none match, it uses
+   `default`.
+2. The key's Durable Object is created with that profile's `locationHint`,
+   and the version bytes go to that profile's bucket.
+3. The profile name is stored with every version. Later writes and reads
+   use the same bucket, wherever they come from. A purged key picks its
+   home again on its next first write.
+
+```jsonc
+"vars": {
+  "STORAGE_PROFILES": {
+    "default": { "backend": "r2", "binding": "BUCKET" },
+    "id": { "backend": "s3", "region": "ap-southeast-3", "bucket": "kiwi-id", "locationHint": "apac-se" }
+  },
+  "STORAGE_ROUTES": [
+    { "keyPrefix": "id:", "profile": "id" },
+    { "country": ["ID"], "profile": "id" }
+  ]
+}
+```
+
+```bash
+npx wrangler secret put S3_ID_ACCESS_KEY_ID
+npx wrangler secret put S3_ID_SECRET_ACCESS_KEY
+```
+
+| Profile field | Applies to | Purpose |
+|---|---|---|
+| `backend` | all | `r2` or `s3` |
+| `binding` | r2 | R2 binding name (default `BUCKET`). Add each one to `r2_buckets` |
+| `endpoint`, `bucket`, `region`, `forcePathStyle` | s3 | As in the [S3 settings](#storage-backends). An empty `endpoint` means AWS in `region` |
+| `locationHint` | all | Where keys homed here create their Durable Object |
+
+Secrets for an S3 profile are `S3_<PROFILE>_ACCESS_KEY_ID` and
+`S3_<PROFILE>_SECRET_ACCESS_KEY` (and optionally `S3_<PROFILE>_SESSION_TOKEN`).
+If those aren't set, Kiwi falls back to the unprefixed `S3_*` secrets.
+Without `STORAGE_PROFILES`, the single-backend settings above become the
+`default` profile.
+
+The behaviour to know about:
+
+- **Listing covers every region.** Listing markers always live in the
+  `default` profile, so `GET /kv?prefix=` is still one call. A write to an
+  `id` key also writes one marker to `default`.
+- **Responses name the bucket.** They carry `X-Storage-Profile`, and
+  `/versions` reports each version's `Profile`.
+- **Prefer prefix routes.** A key's Durable Object is placed by the
+  **first request that reaches it**, even a `GET` for a key that doesn't
+  exist yet. Suppose a German user reads `abc` before an Indonesian user
+  writes it. The bytes go to Jakarta, as the writer's country says, but
+  the object may already sit in Europe. A key prefix gives the same answer
+  for every request, so it doesn't have this problem.
+- **`/readyz` checks every profile.** One unreachable region marks the
+  Worker not ready.
+- **Don't rename or remove a profile that still holds keys.** Their stored
+  versions name it, and reads of those keys fail until the profile is back.
+- **For AWS Jakarta** (`ap-southeast-3`), first enable the region in your
+  AWS account, because it is opt-in. The IAM user needs `s3:PutObject`,
+  `s3:GetObject`, `s3:DeleteObject` and `s3:ListBucket` on the bucket. AWS
+  charges for data transferred out to the internet, Cloudflare included.
+  Only reads that miss the Durable Object's memory cache transfer data.
 
 ## Deploy
 

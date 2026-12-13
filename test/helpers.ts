@@ -2,5 +2,6 @@ import { env } from "cloudflare:workers";
 import type { KiwiEnv } from "../src/config";
 import { blobStore } from "../src/storage";
 
-/** Reads a stored object straight from whichever backend this test project uses. */
-export const rawBlob = (path: string) => blobStore(env as unknown as KiwiEnv).getBlob(path);
+/** Reads a stored object straight from a profile's backend (default: the default profile). */
+export const rawBlob = (path: string, profile = "default") =>
+  blobStore(env as unknown as KiwiEnv, profile).getBlob(path);

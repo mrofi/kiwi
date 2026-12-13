@@ -1,8 +1,20 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
-const worker = (bindings: Record<string, string>) =>
-  cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" }, miniflare: { bindings } });
+const worker = (bindings: Record<string, unknown>, r2Buckets: string[] = []) =>
+  cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" }, miniflare: { bindings, r2Buckets } });
+
+// A second region for routing tests: BUCKET_ID stands in for AWS Jakarta.
+const regions = {
+  STORAGE_PROFILES: {
+    default: { backend: "r2", binding: "BUCKET" },
+    id: { backend: "r2", binding: "BUCKET_ID", locationHint: "apac-se" },
+  },
+  STORAGE_ROUTES: [
+    { keyPrefix: "id:", profile: "id" },
+    { country: ["ID"], profile: "id" },
+  ],
+};
 
 export default defineConfig({
   test: {
@@ -25,10 +37,36 @@ export default defineConfig({
               ],
               test: { name: "s3", include: ["test/api.test.ts", "test/storage.test.ts"] },
             },
+            {
+              // The production shape: default on R2, "id" on an S3 service
+              // (AWS Jakarta in real life), with profile-scoped secrets.
+              plugins: [
+                worker(
+                  {
+                    MAX_VERSIONS: "3",
+                    STORAGE_PROFILES: {
+                      default: { backend: "r2", binding: "BUCKET" },
+                      id: {
+                        backend: "s3",
+                        endpoint: process.env.KIWI_S3_ENDPOINT,
+                        bucket: process.env.KIWI_S3_BUCKET ?? "kiwi-test",
+                        region: "us-east-1",
+                        locationHint: "apac-se",
+                      },
+                    },
+                    STORAGE_ROUTES: regions.STORAGE_ROUTES,
+                    S3_ID_ACCESS_KEY_ID: process.env.KIWI_S3_ACCESS_KEY_ID ?? "minioadmin",
+                    S3_ID_SECRET_ACCESS_KEY: process.env.KIWI_S3_SECRET_ACCESS_KEY ?? "minioadmin",
+                  },
+                  ["BUCKET"],
+                ),
+              ],
+              test: { name: "s3-regions", include: ["test/regions.test.ts"] },
+            },
           ]
         : []),
       {
-        plugins: [worker({ MAX_VERSIONS: "3" })],
+        plugins: [worker({ MAX_VERSIONS: "3", ...regions }, ["BUCKET", "BUCKET_ID"])],
         test: { name: "default", include: ["test/*.test.ts"] },
       },
       {

@@ -35,6 +35,21 @@
     // wnam, enam, sam, weur, eeur, apac, apac-ne, apac-se, oc, afr, me.
     // Empty = near whoever uses the key first. Existing keys never move.
     "LOCATION_HINT": ""
+
+    // Regions (optional). A new key is homed in the first matching route's
+    // profile (key prefix and/or sender country/continent), else "default";
+    // it then stays there. Credentials per S3 profile are secrets named
+    // S3_<PROFILE>_ACCESS_KEY_ID / S3_<PROFILE>_SECRET_ACCESS_KEY.
+    // Example: Indonesia on AWS Jakarta, everything else on R2:
+    //
+    // "STORAGE_PROFILES": {
+    //   "default": { "backend": "r2", "binding": "BUCKET" },
+    //   "id": { "backend": "s3", "region": "ap-southeast-3", "bucket": "kiwi-id", "locationHint": "apac-se" }
+    // },
+    // "STORAGE_ROUTES": [
+    //   { "keyPrefix": "id:", "profile": "id" },
+    //   { "country": ["ID"], "profile": "id" }
+    // ]
   }
   // Secrets (optional), set with `wrangler secret put`:
   //   AUTH_TOKEN      bearer token required on /kv routes

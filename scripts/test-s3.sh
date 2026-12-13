@@ -19,4 +19,4 @@ curl -fs --aws-sigv4 "aws:amz:us-east-1:s3" --user minioadmin:minioadmin \
   -X PUT "http://127.0.0.1:${PORT}/${BUCKET}" >/dev/null
 
 KIWI_S3_ENDPOINT="http://127.0.0.1:${PORT}" KIWI_S3_BUCKET="$BUCKET" \
-  npx vitest run --project s3 "$@"
+  npx vitest run --project s3 --project s3-regions "$@"
