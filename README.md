@@ -1,8 +1,8 @@
 # 🥝 Kiwi
 
 **Key-value In Workers, Instantly.** A versioned key-value store that runs
-entirely on Cloudflare: one Worker, one Durable Object class, one R2
-bucket. There are no servers, peers or cluster.
+on Cloudflare: one Worker, one Durable Object class, and one bucket,
+either R2 or any S3-compatible service. There are no servers, peers or cluster.
 
 Kiwi is the Cloudflare-native sibling of
 [`kv-store`](https://github.com/mrofi/kv-store) (Go, S3-backed). It speaks
@@ -19,7 +19,7 @@ client ──► Worker (router, auth, size limits)
            KeyObject  ← one Durable Object per key
            ├─ SQLite: version index (source of truth for "what's current")
            ├─ memory: latest value (hot cache, never stale)
-           └─ R2:     ver/<key>/<versionId>   immutable version bytes
+           └─ R2 / S3: ver/<key>/<versionId>  immutable version bytes
                       kv/<key>                empty marker, only while live (for listing)
 ```
 
@@ -39,7 +39,7 @@ Every request for a key is routed to that key's Durable Object, so:
 - **Versioned writes.** Each `PUT` creates a new version. `DELETE` leaves a
   delete marker, the way S3 versioning does, and older versions stay
   readable by id.
-- **Version cap** (`MAX_VERSIONS`). Older versions and their R2 blobs are
+- **Version cap** (`MAX_VERSIONS`). Older versions and their blobs are
   pruned on each write.
 - **Cleanup of deleted keys** (`DELETED_KEY_RETENTION_DAYS`). A deleted
   key's history stays readable for 30 days by default. After that, an alarm
@@ -51,7 +51,11 @@ Every request for a key is routed to that key's Durable Object, so:
 - **Conditional GET.** A `GET` with `If-None-Match: "<versionId>"` returns
   `304` when that version is still current.
 - **Prefix listing with a cursor.** `GET /kv?prefix=…&cursor=…&limit=…`
-  makes one R2 list call per page.
+  makes one storage list call per page.
+- **Swappable storage** (`STORAGE_BACKEND`). R2 through its binding (the
+  default), or any S3-compatible service: AWS S3, DigitalOcean Spaces,
+  MinIO, IDrive e2, Backblaze B2, Wasabi, and others. See
+  [Storage backends](#storage-backends).
 - **Optional encryption at rest** (`ENCRYPTION_KEY`). Values are encrypted
   with AES-256-GCM, stored as `nonce‖ciphertext‖tag`. This is
   byte-compatible with the Go `EncryptedS3Store`.
@@ -72,9 +76,9 @@ Every request for a key is routed to that key's Durable Object, so:
 | `DELETE` | `/kv/{key}` | Delete. Leaves a delete marker; history stays |
 | `GET` | `/kv?prefix=&cursor=&limit=` | List live keys: `{ keys: [{Key, Size, LastModified, VersionID}], cursor }` |
 | `GET` | `/healthz` | Liveness |
-| `GET` | `/readyz` | Readiness: `200` if R2 is reachable, `503` if not |
+| `GET` | `/readyz` | Readiness: `200` if the storage backend is reachable, `503` if not |
 
-Responses carry `X-Version-Id`, `X-ETag` (R2's etag for the stored bytes),
+Responses carry `X-Version-Id`, `X-ETag` (the storage backend's etag for the stored bytes),
 `X-Updated-At` and `ETag: "<versionId>"`. A key must not be empty, must not
 contain `/`, and must be at most 512 bytes. Percent-encode it in the path.
 
@@ -91,11 +95,56 @@ curl        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 |---|---|---|---|
 | `MAX_VERSIONS` | var | `10` | Most versions kept per key, delete markers included |
 | `MAX_VALUE_SIZE` | var | `10485760` (10 MiB) | Largest `PUT` body allowed, in bytes. Larger bodies get `413` |
-| `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from R2 |
+| `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from storage |
 | `DELETED_KEY_RETENTION_DAYS` | var | `30` | Days a deleted key keeps its history before it is purged. `never` keeps it forever |
 | `LOCATION_HINT` | var | *(empty)* | Region where a key's Durable Object is created on first use: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. Empty means near the first request. Unknown values are logged and ignored |
 | `AUTH_TOKEN` | secret | *(unset)* | Bearer token required on `/kv` routes. Unset means no auth |
 | `ENCRYPTION_KEY` | secret | *(unset)* | Base64-encoded 32-byte key (`openssl rand -base64 32`) |
+
+## Storage backends
+
+`STORAGE_BACKEND=r2` (the default) uses the `BUCKET` binding.
+`STORAGE_BACKEND=s3` talks to any S3-compatible service over its HTTP API
+with SigV4 signing. The body is sent unsigned over HTTPS, so large values
+cost no CPU to hash.
+
+| Setting | Kind | Default | Purpose |
+|---|---|---|---|
+| `S3_ENDPOINT` | var | AWS in `S3_REGION` | Service URL |
+| `S3_BUCKET` | var | — | Bucket name (required) |
+| `S3_REGION` | var | `us-east-1` | Signing region |
+| `S3_FORCE_PATH_STYLE` | var | `true` if `S3_ENDPOINT` is set | Use `endpoint/bucket/key` rather than `bucket.endpoint/key` |
+| `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | secret | — | Credentials (required) |
+| `S3_SESSION_TOKEN` | secret | *(unset)* | For temporary credentials |
+
+| Provider | `S3_ENDPOINT` | `S3_REGION` |
+|---|---|---|
+| AWS S3 | *(leave empty)* | your bucket's region, e.g. `ap-southeast-1` |
+| DigitalOcean Spaces | `https://<region>.digitaloceanspaces.com` | `us-east-1` (Spaces accepts it for signing) |
+| IDrive e2 | the endpoint shown in the e2 console | the region shown with it |
+| MinIO | `http://<host>:9000` | `us-east-1` |
+| Backblaze B2 | `https://s3.<region>.backblazeb2.com` | e.g. `us-west-004` |
+| R2 through its S3 API | `https://<account_id>.r2.cloudflarestorage.com` | `auto` |
+
+How the S3 backend differs from R2:
+
+- **Markers carry their metadata in their names.** S3 listings return no
+  custom metadata, so a live key's marker is `kv/<key>/<versionId>.<size>`.
+  Each write puts the new marker, lists that key's markers, and deletes the
+  old ones.
+- **One write is more storage operations.** On S3 a `PUT` is 2 PUTs, 1
+  LIST and 1 DELETE; on R2 it is 2 PUTs. That's free on IDrive e2, which
+  doesn't charge for operations, and costs fractions of a cent per
+  thousand writes on AWS.
+- **Listing order differs slightly.** When one key is a prefix of another
+  and the next character sorts below `/` (for example `.` or `-`), the
+  longer key is listed first: `user_1.notes` comes before `user_1`. Paging
+  with the cursor still returns every key exactly once.
+- **Distance adds latency.** A key's Durable Object calls the service from
+  its own data centre, so pick a bucket region near `LOCATION_HINT`.
+- **Switching backends doesn't move data.** Kiwi keeps its version list in
+  Durable Objects, but the bytes stay in the old bucket. Copy `ver/` across
+  before switching. The `kv/` markers are rebuilt on each key's next write.
 
 ## Deploy
 
@@ -112,6 +161,7 @@ pnpm run deploy
 ```bash
 pnpm dev          # local worker with simulated R2 and Durable Objects
 pnpm test         # vitest in workerd; a second project runs with auth + encryption on
+pnpm test:s3      # the API and storage tests against a throwaway MinIO container
 pnpm typecheck
 ```
 
@@ -127,7 +177,7 @@ pnpm typecheck
 - **Per-key throughput.** One Durable Object handles roughly 1k requests
   per second. Spread hot traffic across several keys rather than one.
 - **Listing can briefly lag a write.** The write is committed once the
-  Durable Object's SQLite row exists. The R2 marker that listing reads is
+  Durable Object's SQLite row exists. The marker that listing reads is
   updated right after that, as best-effort housekeeping. If the marker
   update fails, it is logged and corrected by the next write to the key.
   `GET` is never affected.

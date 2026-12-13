@@ -1,0 +1,43 @@
+/**
+ * Where Kiwi keeps bytes. The Durable Object's SQLite stays the source of
+ * truth for which version is current; a BlobStore only holds:
+ *   - immutable version blobs, under ver/<key>/<versionId>
+ *   - one listing marker per live key, so GET /kv?prefix= is a single list call
+ * Keys never contain '/', so these paths are unambiguous.
+ */
+export interface Marker {
+  key: string;
+  versionId: string;
+  size: number;
+  updatedAt: number; // epoch ms
+}
+
+export interface MarkerPage {
+  markers: Marker[];
+  /** Pass back to get the next page; null when this was the last one. */
+  cursor: string | null;
+}
+
+export interface BlobStore {
+  /** Stores a version's bytes; returns the backend's etag for them. */
+  putBlob(path: string, body: ArrayBuffer): Promise<{ etag: string }>;
+  /** null when the blob does not exist. */
+  getBlob(path: string): Promise<ArrayBuffer | null>;
+  /** Deleting a missing blob is not an error. */
+  deleteBlobs(paths: string[]): Promise<void>;
+
+  /** Records that key is live at this version, replacing any older marker. */
+  putMarker(marker: Marker): Promise<void>;
+  /** Removes the key from listings. */
+  deleteMarker(key: string): Promise<void>;
+  /** Live keys starting with prefix, sorted, at most limit (≤1000) per page. */
+  listMarkers(prefix: string, cursor: string | undefined, limit: number): Promise<MarkerPage>;
+
+  /** Throws when the backend cannot be reached or refuses our credentials. */
+  ping(): Promise<void>;
+}
+
+export const versionPath = (key: string, versionId: string) => `ver/${key}/${versionId}`;
+
+/** Version ids start with 12 hex digits of epoch milliseconds (see ids.ts). */
+export const versionTime = (versionId: string) => parseInt(versionId.slice(0, 12), 16) || 0;

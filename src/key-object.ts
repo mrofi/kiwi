@@ -2,12 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { type KiwiEnv, settings } from "./config";
 import { decrypt, encrypt, importKey } from "./crypto";
 import { newVersionId } from "./ids";
-
-/** R2 object holding one version's bytes. Keys never contain '/', so this is unambiguous. */
-export const versionObjectKey = (key: string, versionId: string) => `ver/${key}/${versionId}`;
-/** Empty R2 marker that exists only while the key is live; listing walks these. */
-export const markerKey = (key: string) => `kv/${key}`;
-export const MARKER_PREFIX = "kv/";
+import { type BlobStore, blobStore, versionPath } from "./storage";
 
 export interface EntryMeta {
   versionId: string;
@@ -59,14 +54,15 @@ const toMeta = (r: Row): EntryMeta => ({
 
 /**
  * One instance per key. SQLite holds the version index (the source of truth
- * for "what is current"), R2 holds the bytes, and memory holds the latest
+ * for "what is current"), the blob store (R2 or any S3-compatible service)
+ * holds the bytes, and memory holds the latest
  * value. Every request for the key lands here, so the cache can never be
  * stale and writes are strictly ordered: no peer pushes, no TTL window.
  */
 export class KeyObject extends DurableObject<KiwiEnv> {
   private sql: SqlStorage;
   private hot: { versionId: string; value: ArrayBuffer } | null = null;
-  /** Tail of the write queue: writes run one at a time, even across awaits on R2. */
+  /** Tail of the write queue: writes run one at a time, even across awaits on storage. */
   private writes: Promise<unknown> = Promise.resolve();
   /**
    * The table is created on the first write, not in the constructor: an
@@ -118,6 +114,10 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     return r && !r.deleted ? r : null;
   }
 
+  private get store(): BlobStore {
+    return blobStore(this.env);
+  }
+
   private async cipherKey(): Promise<CryptoKey | null> {
     return this.env.ENCRYPTION_KEY ? importKey(this.env.ENCRYPTION_KEY) : null;
   }
@@ -134,14 +134,12 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       const versionId = newVersionId();
       const ck = await this.cipherKey();
       const stored = ck ? await encrypt(ck, value) : value;
-      const obj = await this.env.BUCKET.put(versionObjectKey(key, versionId), stored, {
-        httpMetadata: opts.contentType ? { contentType: opts.contentType } : undefined,
-      });
+      const { etag } = await this.store.putBlob(versionPath(key, versionId), stored);
 
       this.ensureTable();
       const row: Row = {
         version_id: versionId,
-        etag: obj.etag,
+        etag,
         size: value.byteLength,
         content_type: opts.contentType ?? null,
         updated_at: Date.now(),
@@ -156,10 +154,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       // The write is committed once the row exists; the marker and pruning
       // are housekeeping, so their failure must not turn a success into a 500.
       await this.housekeep(
-        () =>
-          this.env.BUCKET.put(markerKey(key), new Uint8Array(0), {
-            customMetadata: { versionId, size: String(row.size), updatedAt: String(row.updated_at) },
-          }),
+        () => this.store.putMarker({ key, versionId, size: row.size, updatedAt: row.updated_at }),
         () => this.prune(key, cfg.maxVersions),
       );
       return { ok: true, entry: toMeta(row) };
@@ -177,12 +172,9 @@ export class KeyObject extends DurableObject<KiwiEnv> {
 
     if (this.hot?.versionId === row.version_id) return { ...toMeta(row), value: this.hot.value };
 
-    const obj = await this.env.BUCKET.get(versionObjectKey(key, row.version_id));
-    if (!obj) {
-      // Pruned between the index read and the fetch; the caller sees "gone".
-      return null;
-    }
-    let value = await obj.arrayBuffer();
+    let value = await this.store.getBlob(versionPath(key, row.version_id));
+    // Pruned between the index read and the fetch; the caller sees "gone".
+    if (!value) return null;
     const ck = await this.cipherKey();
     if (ck) value = await decrypt(ck, value);
 
@@ -229,13 +221,13 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       this.hot = null;
       const retention = settings(this.env).deletedRetentionMs;
       if (retention !== null) {
-        // The alarm needs the key to find its R2 blobs; ctx.id.name is not
+        // The alarm needs the key to find its blobs; ctx.id.name is not
         // reliably set when an alarm wakes the object, so keep it ourselves.
         this.ctx.storage.kv.put("key", key);
         await this.ctx.storage.setAlarm(now + retention);
       }
       await this.housekeep(
-        () => this.env.BUCKET.delete(markerKey(key)),
+        () => this.store.deleteMarker(key),
         () => this.prune(key, settings(this.env).maxVersions),
       );
       return true;
@@ -260,9 +252,9 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       const blobs = this.sql
         .exec<{ version_id: string }>("SELECT version_id FROM versions WHERE deleted = 0")
         .toArray()
-        .map((r) => versionObjectKey(key, r.version_id));
-      for (let i = 0; i < blobs.length; i += 1000) await this.env.BUCKET.delete(blobs.slice(i, i + 1000));
-      await this.env.BUCKET.delete(markerKey(key)); // in case the delete's own removal failed
+        .map((r) => versionPath(key, r.version_id));
+      await this.store.deleteBlobs(blobs);
+      await this.store.deleteMarker(key); // in case the delete's own removal failed
 
       await this.ctx.storage.deleteAll();
       this.hasTable = false;
@@ -289,8 +281,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       )
       .toArray();
     if (old.length === 0) return;
-    const blobs = old.filter((r) => !r.deleted).map((r) => versionObjectKey(key, r.version_id));
-    for (let i = 0; i < blobs.length; i += 1000) await this.env.BUCKET.delete(blobs.slice(i, i + 1000));
+    await this.store.deleteBlobs(old.filter((r) => !r.deleted).map((r) => versionPath(key, r.version_id)));
     this.sql.exec("DELETE FROM versions WHERE seq <= ?", old[0].seq);
   }
 }

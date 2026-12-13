@@ -1,5 +1,6 @@
-import { env, exports } from "cloudflare:workers";
+import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { rawBlob } from "./helpers";
 
 let n = 0;
 const fresh = (base = "key") => `${base}-${Date.now()}-${n++}`;
@@ -66,7 +67,7 @@ describe("kv", () => {
     for (let i = 1; i < 5; i++) await put(key, String(i));
     const versions = (await (await call(`/kv/${key}/versions`)).json()) as unknown[];
     expect(versions).toHaveLength(3);
-    expect(await env.BUCKET.head(`ver/${key}/${first}`)).toBeNull();
+    expect(await rawBlob(`ver/${key}/${first}`)).toBeNull();
     expect((await call(`/kv/${key}?version=${first}`)).status).toBe(404);
   });
 
@@ -107,6 +108,15 @@ describe("kv", () => {
     const got = new Uint8Array(await (await call(`/kv/${key}`)).arrayBuffer());
     expect(got.byteLength).toBe(big.byteLength);
     expect(got[got.byteLength - 1]).toBe(7);
+  });
+
+  it("round-trips and lists keys with characters that need escaping", async () => {
+    const prefix = fresh("odd") + ".";
+    const odd = [prefix + "a b+c", prefix + "x&y<z>'\"", prefix + "ünï(cø)dé*!", prefix + "%41~"];
+    for (const k of odd) expect((await put(k, k)).status).toBe(200);
+    for (const k of odd) expect(await (await call(`/kv/${encodeURIComponent(k)}`)).text()).toBe(k);
+    const list = (await (await call(`/kv?prefix=${encodeURIComponent(prefix)}`)).json()) as { keys: Array<{ Key: string }> };
+    expect(list.keys.map((k) => k.Key).sort()).toEqual([...odd].sort());
   });
 
   it("lists live keys by prefix with a cursor", async () => {

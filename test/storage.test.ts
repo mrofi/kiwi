@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { KeyObject } from "../src/key-object";
+import { rawBlob } from "./helpers";
 
 let n = 0;
 const fresh = () => `st-${Date.now()}-${n++}`;
@@ -75,7 +76,7 @@ describe("cleanup of deleted keys", () => {
 
     expect(await stub.versions()).toEqual([]);
     expect(await stub.get(key, v1)).toBeNull();
-    expect(await env.BUCKET.head(`ver/${key}/${v1}`)).toBeNull();
+    expect(await rawBlob(`ver/${key}/${v1}`)).toBeNull();
     const size = await runInDurableObject(stub, (_i, s) => s.storage.sql.databaseSize);
     expect(size).toBeLessThan(16384);
 

@@ -1,5 +1,6 @@
-import { env, exports } from "cloudflare:workers";
+import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { rawBlob } from "../helpers";
 
 const auth = { Authorization: "Bearer test-token" };
 const call = (path: string, init?: RequestInit) => exports.default.fetch(`http://kiwi${path}`, init);
@@ -19,7 +20,7 @@ describe("encryption at rest", () => {
     expect(res.status).toBe(200);
     const vid = res.headers.get("X-Version-Id")!;
 
-    const raw = await (await env.BUCKET.get(`ver/${key}/${vid}`))!.text();
+    const raw = new TextDecoder().decode((await rawBlob(`ver/${key}/${vid}`))!);
     expect(raw).not.toContain("plaintext value");
 
     expect(await (await call(`/kv/${key}`, { headers: auth })).text()).toBe("plaintext value");

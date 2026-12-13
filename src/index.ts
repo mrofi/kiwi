@@ -1,5 +1,6 @@
 import { type KiwiEnv, settings } from "./config";
-import { type EntryMeta, type KeyObject, MARKER_PREFIX } from "./key-object";
+import type { EntryMeta, KeyObject } from "./key-object";
+import { blobStore } from "./storage";
 import { validateKey } from "./validate";
 
 export { KeyObject } from "./key-object";
@@ -118,22 +119,22 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
   }
 }
 
-/** GET /kv?prefix=&cursor=&limit= — live keys, sorted, one R2 list page per call. */
+/** GET /kv?prefix=&cursor=&limit= — live keys, sorted, one storage list call per page. */
 async function handleList(env: KiwiEnv, url: URL): Promise<Response> {
   const prefix = url.searchParams.get("prefix") ?? "";
   const cursor = url.searchParams.get("cursor") ?? undefined;
   const rawLimit = Number(url.searchParams.get("limit") ?? 1000);
   const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(Math.floor(rawLimit), 1000) : 1000;
 
-  const page = await env.BUCKET.list({ prefix: MARKER_PREFIX + prefix, cursor, limit, include: ["customMetadata"] });
+  const page = await blobStore(env).listMarkers(prefix, cursor, limit);
   return json({
-    keys: page.objects.map((o) => ({
-      Key: o.key.slice(MARKER_PREFIX.length),
-      Size: Number(o.customMetadata?.size ?? 0),
-      LastModified: new Date(Number(o.customMetadata?.updatedAt) || o.uploaded.getTime()).toISOString(),
-      VersionID: o.customMetadata?.versionId ?? "",
+    keys: page.markers.map((m) => ({
+      Key: m.key,
+      Size: m.size,
+      LastModified: new Date(m.updatedAt).toISOString(),
+      VersionID: m.versionId,
     })),
-    cursor: page.truncated ? page.cursor : null,
+    cursor: page.cursor,
   });
 }
 
@@ -146,10 +147,10 @@ export default {
       if (path === "/healthz") return new Response(null, { status: 200 });
       if (path === "/readyz") {
         try {
-          await env.BUCKET.head("kiwi-readyz-probe");
+          await blobStore(env).ping();
           return new Response(null, { status: 200 });
         } catch (err) {
-          console.error("kiwi: readyz check failed:", err);
+          console.error("kiwi: readyz check failed:", err); // details stay in the log, not the response
           return text(503, "not ready");
         }
       }

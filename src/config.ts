@@ -1,5 +1,17 @@
 /** Runtime settings, parsed from wrangler vars and secrets. */
-export type KiwiEnv = Env & {
+export type KiwiEnv = Omit<Env, "BUCKET"> & {
+  /** R2 binding; only needed when STORAGE_BACKEND is r2 (the default). */
+  BUCKET?: R2Bucket;
+  /** "r2" (default) or "s3" for any S3-compatible service. */
+  STORAGE_BACKEND?: string;
+  S3_ENDPOINT?: string;
+  S3_BUCKET?: string;
+  S3_REGION?: string;
+  S3_FORCE_PATH_STYLE?: string;
+  /** Secrets. */
+  S3_ACCESS_KEY_ID?: string;
+  S3_SECRET_ACCESS_KEY?: string;
+  S3_SESSION_TOKEN?: string;
   /** Bearer token required on /kv routes; unset disables the check. */
   AUTH_TOKEN?: string;
   /** Base64 32-byte key; set enables AES-256-GCM at-rest encryption. */
