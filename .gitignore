@@ -2,3 +2,6 @@ node_modules/
 .wrangler/
 .dev.vars
 dist/
+# Personal deploy config (endpoint, bucket) and local secrets
+wrangler.production.jsonc
+.auth-token
