@@ -56,6 +56,11 @@ function parseMarker(path: string): Marker | null {
  * CPU for hashing.
  */
 export class S3BlobStore implements BlobStore {
+  /**
+   * Cloudflare caps the body of an outgoing request from a Durable Object
+   * at 100 MiB. Encryption adds a little, so a 100 MiB value can exceed it.
+   */
+  maxPutSize = 100 * 1024 * 1024;
   private aws: AwsClient;
   private base: string;
 

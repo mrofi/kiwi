@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { type KiwiEnv, settings } from "./config";
 import { decrypt, encrypt, importKey } from "./crypto";
-import { decryptStream, encryptStream, streamCipherSize } from "./stream-crypto";
+import { decryptStream, encryptStream, maxPlainForCipher, streamCipherSize } from "./stream-crypto";
 import { newVersionId } from "./ids";
 import { blobStore, DEFAULT_PROFILE, versionPath } from "./storage";
 
@@ -48,7 +48,11 @@ export interface PutOptions {
   profile?: string;
 }
 
-export type PutResult = { ok: true; entry: EntryMeta } | { ok: false; reason: "precondition"; current: EntryMeta | null };
+export type PutResult =
+  | { ok: true; entry: EntryMeta }
+  | { ok: false; reason: "precondition"; current: EntryMeta | null }
+  /** The key's storage backend can't take an object this large; `limit` is the largest value it can. */
+  | { ok: false; reason: "too-large"; limit: number };
 
 type Row = {
   version_id: string;
@@ -233,12 +237,19 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       const versionId = newVersionId();
       const encrypted = !!this.env.ENCRYPTION_KEY;
       const storedSize = encrypted ? streamCipherSize(size) : size;
+      const profile = this.home(opts.profile);
+      const store = blobStore(this.env, profile);
+
+      // Refuse before reading a byte, rather than failing after the upload.
+      if (store.maxPutSize !== undefined && storedSize > store.maxPutSize) {
+        await body.cancel().catch(() => {});
+        return { ok: false, reason: "too-large", limit: encrypted ? maxPlainForCipher(store.maxPutSize) : store.maxPutSize };
+      }
+
       const source = encrypted ? body.pipeThrough(await encryptStream(this.rawKey(), size)) : body;
       const fixed = new FixedLengthStream(storedSize);
-      const profile = this.home(opts.profile);
-
       const [{ etag }] = await Promise.all([
-        blobStore(this.env, profile).putBlobStream(versionPath(key, versionId), fixed.readable, storedSize),
+        store.putBlobStream(versionPath(key, versionId), fixed.readable, storedSize),
         source.pipeTo(fixed.writable),
       ]);
 

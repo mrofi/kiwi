@@ -112,3 +112,15 @@ describe("stream decryption rejects tampering", () => {
     await expect(open(new Uint8Array([...ct, 1, 2, 3]), n)).rejects.toThrow();
   });
 });
+
+describe("maxPlainForCipher", () => {
+  it("returns the largest plaintext whose ciphertext fits", async () => {
+    const { maxPlainForCipher } = await import("../src/stream-crypto");
+    for (const limit of [100 * 1024 * 1024, 5_000_000, 65_536 + 44, 1000]) {
+      const n = maxPlainForCipher(limit);
+      expect(streamCipherSize(n)).toBeLessThanOrEqual(limit);
+      expect(streamCipherSize(n + 1)).toBeGreaterThan(limit);
+    }
+    expect(maxPlainForCipher(100 * 1024 * 1024)).toBe(104_831_972);
+  });
+});

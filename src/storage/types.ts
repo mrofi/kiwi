@@ -19,6 +19,9 @@ export interface MarkerPage {
 }
 
 export interface BlobStore {
+  /** Largest single object this backend can be sent, in stored bytes; undefined = no known limit. */
+  maxPutSize?: number;
+
   /** Stores a version's bytes; returns the backend's etag for them. */
   putBlob(path: string, body: ArrayBuffer): Promise<{ etag: string }>;
   /** null when the blob does not exist. */

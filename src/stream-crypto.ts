@@ -33,6 +33,14 @@ export const chunkCount = (size: number, chunkSize: number) => Math.max(1, Math.
 export const streamCipherSize = (size: number, chunkSize = DEFAULT_CHUNK_SIZE) =>
   HEADER_SIZE + size + TAG_SIZE * chunkCount(size, chunkSize);
 
+/** Largest plaintext whose ciphertext fits in `limit` stored bytes. */
+export function maxPlainForCipher(limit: number, chunkSize = DEFAULT_CHUNK_SIZE): number {
+  let n = Math.max(0, limit - HEADER_SIZE - TAG_SIZE * chunkCount(limit, chunkSize));
+  while (n > 0 && streamCipherSize(n + 1, chunkSize) <= limit) n++;
+  while (n > 0 && streamCipherSize(n, chunkSize) > limit) n--;
+  return n;
+}
+
 let hkdfCache: { raw: string; key: Promise<CryptoKey> } | null = null;
 
 function masterKey(rawBase64: string): Promise<CryptoKey> {

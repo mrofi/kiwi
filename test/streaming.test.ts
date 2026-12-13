@@ -96,3 +96,29 @@ describe("streaming large values (STREAM_THRESHOLD = 1 MiB)", () => {
     expect(cond.status).toBe(304);
   });
 });
+
+describe("backend upload limit", () => {
+  it("answers 413 with the real limit before reading the body", async () => {
+    const { runInDurableObject } = await import("cloudflare:test");
+    const { env } = await import("cloudflare:workers");
+    const { blobStore } = await import("../src/storage");
+    const key = fresh();
+    const stub = (env as any).KEYS.getByName(key);
+    // Give this backend a 1.5 MiB ceiling for the duration of the test.
+    await runInDurableObject(stub, () => {
+      (blobStore(env as any) as { maxPutSize?: number }).maxPutSize = 1.5 * MiB;
+    });
+    try {
+      const res = await call(`/kv/${key}`, { method: "PUT", body: pattern(2 * MiB) });
+      expect(res.status).toBe(413);
+      expect(await res.text()).toMatch(/storage limit of \d+ bytes/);
+      expect((await call(`/kv/${key}`)).status).toBe(404);
+    } finally {
+      await runInDurableObject(stub, () => {
+        const s = blobStore(env as any) as { maxPutSize?: number; constructor: { name: string } };
+        if (s.constructor.name === "S3BlobStore") s.maxPutSize = 100 * MiB;
+        else delete s.maxPutSize;
+      });
+    }
+  });
+});

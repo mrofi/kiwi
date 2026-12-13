@@ -144,6 +144,9 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
         result = await stub.put(key, body, opts);
       }
       if (!result.ok) {
+        if (result.reason === "too-large") {
+          return text(413, `value exceeds this key's storage limit of ${result.limit} bytes`);
+        }
         return text(412, "precondition failed", result.current ? { "X-Version-Id": result.current.versionId } : undefined);
       }
       return new Response(null, { status: 200, headers: entryHeaders(result.entry) });
