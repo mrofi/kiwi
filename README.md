@@ -227,9 +227,9 @@ with the master key are readable with the master key and the bucket, and
 ones stored unencrypted are readable from the bucket alone.
 
 **Turn off object versioning on S3 buckets**, or expire noncurrent versions
-quickly. Otherwise a "deleted" object stays in the bucket as an old version,
-and `reencrypt`'s deletion of old copies doesn't remove anything. R2 has no
-object versioning.
+quickly (see [Bucket versioning](#bucket-versioning-leave-it-off)).
+Otherwise a "deleted" object stays in the bucket as an old version, and
+`reencrypt`'s deletion of old copies doesn't remove anything.
 
 A key leaked from your machine or password manager is the likely case.
 Rotate and `rewrap` (below): the wrapped data keys are replaced, so the old
@@ -321,6 +321,47 @@ How the S3 backend differs from R2:
 - **Switching backends doesn't move data.** Kiwi keeps its version list in
   Durable Objects, but the bytes stay in the old bucket. Copy `ver/` across
   before switching. The `kv/` markers are rebuilt on each key's next write.
+
+### Bucket versioning: leave it off
+
+Kiwi keeps its own version history, so the provider's object versioning
+adds nothing and gets in the way.
+
+- **Kiwi never overwrites a stored version.** Every write is a new,
+  immutable object (`ver/<key>/<versionId>`), indexed in the key's Durable
+  Object. Old versions stay readable with `?version=` up to `MAX_VERSIONS`.
+  A delete only adds a delete marker, and the data stays for
+  `DELETED_KEY_RETENTION_DAYS`.
+- **Kiwi only deletes on purpose:** versions past `MAX_VERSIONS`, keys
+  purged after their retention, and old copies replaced by `reencrypt`.
+  Bucket versioning would keep a hidden copy of each of those. You keep
+  paying to store them, and old data you meant to remove stays readable to
+  anyone with the bucket's credentials.
+
+On a bucket that already has versioning, suspend it, and add a lifecycle
+rule that expires noncurrent versions, so that copies written before the
+suspension are still cleaned up:
+
+```xml
+<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Rule>
+    <ID>kiwi-expire-old-copies</ID>
+    <Filter><Prefix></Prefix></Filter>
+    <Status>Enabled</Status>
+    <NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>
+    <Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>
+  </Rule>
+</LifecycleConfiguration>
+```
+
+Most providers also offer both settings in their web console. R2 has no
+object versioning.
+
+**What versioning would have protected against** is someone deleting
+objects in the bucket directly, outside Kiwi: a leaked bucket key, or a
+bug. Kiwi's history lives in the same bucket, so it can't help there. For
+that, back the bucket up to a second one whose credentials Kiwi doesn't
+hold, rather than turning versioning back on.
 
 ## Regions
 
