@@ -93,28 +93,56 @@ async function handleKey(req: Request, env: KiwiEnv, url: URL, rawKey: string, s
     case "GET":
     case "HEAD": {
       const version = url.searchParams.get("version") ?? undefined;
-      if (req.method === "HEAD" && !version) {
-        const meta = await stub.head();
-        return meta ? new Response(null, { headers: entryHeaders(meta) }) : new Response(null, { status: 404 });
+      const inm = req.headers.get("If-None-Match");
+      // HEAD and conditional GETs are answered from metadata alone, so no
+      // storage download is started only to be thrown away.
+      if (req.method === "HEAD" || inm) {
+        const meta = await stub.head(version);
+        if (!meta) return req.method === "HEAD" ? new Response(null, { status: 404 }) : text(404, "not found");
+        if (inm && unquote(inm) === meta.versionId) return new Response(null, { status: 304, headers: entryHeaders(meta) });
+        if (req.method === "HEAD") return new Response(null, { headers: entryHeaders(meta) });
       }
       const entry = await stub.get(key, version);
       if (!entry) return text(404, "not found");
       const h = entryHeaders(entry);
-      const inm = req.headers.get("If-None-Match");
-      if (inm && unquote(inm) === entry.versionId) return new Response(null, { status: 304, headers: h });
-      return new Response(req.method === "HEAD" ? null : entry.value, { headers: h });
+      // Large values stream straight through; FixedLengthStream gives the
+      // response its Content-Length.
+      if (entry.stream) {
+        h.set("Content-Length", String(entry.size));
+        return new Response(entry.stream.pipeThrough(new FixedLengthStream(entry.size)), { headers: h });
+      }
+      return new Response(entry.value!, { headers: h });
     }
     case "PUT": {
-      const { maxValueSize } = settings(env);
-      const body = await readBody(req, maxValueSize);
-      if (body === "too-large") return text(413, `value exceeds maximum size of ${maxValueSize} bytes`);
+      const { maxValueSize, streamThreshold } = settings(env);
+      const declared = req.headers.get("Content-Length");
+      const size = declared === null ? null : Number(declared);
+      if (size !== null && (!Number.isSafeInteger(size) || size < 0)) return text(400, "invalid Content-Length");
+      if (size !== null && size > maxValueSize) return text(413, `value exceeds maximum size of ${maxValueSize} bytes`);
+
       const ifMatch = req.headers.get("If-Match");
-      const result = await stub.put(key, body, {
+      const opts = {
         ifMatch: ifMatch ? unquote(ifMatch) : undefined,
         ifNoneMatch: req.headers.get("If-None-Match")?.trim() === "*",
         contentType: req.headers.get("Content-Type"),
         profile,
-      });
+      };
+
+      let result;
+      if (size !== null && size > streamThreshold && req.body) {
+        // Never buffered here: the body streams to the Durable Object and on
+        // to storage, so the Worker spends almost no CPU on it.
+        result = await stub.putStream(key, req.body, size, opts);
+      } else {
+        const limit = Math.min(streamThreshold, maxValueSize);
+        const body = await readBody(req, limit);
+        if (body === "too-large") {
+          return maxValueSize > streamThreshold
+            ? text(411, `values over ${streamThreshold} bytes must be sent with Content-Length`)
+            : text(413, `value exceeds maximum size of ${maxValueSize} bytes`);
+        }
+        result = await stub.put(key, body, opts);
+      }
       if (!result.ok) {
         return text(412, "precondition failed", result.current ? { "X-Version-Id": result.current.versionId } : undefined);
       }

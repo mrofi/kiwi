@@ -106,6 +106,25 @@ export class S3BlobStore implements BlobStore {
     return res.arrayBuffer();
   }
 
+  async putBlobStream(path: string, body: ReadableStream<Uint8Array>, _length: number) {
+    // A FixedLengthStream body makes the request carry Content-Length;
+    // S3 refuses chunked uploads (411 MissingContentLength).
+    const res = await this.send("PUT", path, { body });
+    if (!res.ok) return this.fail("put", res);
+    await res.body?.cancel();
+    return { etag: (res.headers.get("ETag") ?? "").replace(/"/g, "") };
+  }
+
+  async getBlobStream(path: string) {
+    const res = await this.send("GET", path);
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return null;
+    }
+    if (!res.ok) return this.fail("get", res);
+    return res.body;
+  }
+
   async deleteBlobs(paths: string[]) {
     // One DELETE each: multi-object delete needs Content-MD5, which not every provider waives.
     for (let i = 0; i < paths.length; i += PARALLEL) {

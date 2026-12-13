@@ -96,8 +96,11 @@ describe("kv", () => {
     expect((await call(`/kv/${key}`, { headers: { "If-None-Match": `"${v1}"` } })).status).toBe(304);
   });
 
-  it("413s on values over MAX_VALUE_SIZE", async () => {
-    const res = await put(fresh(), new Uint8Array(10 * 1024 * 1024 + 1));
+  it("413s on values over MAX_VALUE_SIZE, before reading them", async () => {
+    const { default: worker } = await import("../src/index");
+    const { env } = await import("cloudflare:workers");
+    const small = { ...env, MAX_VALUE_SIZE: "1000" } as unknown as Parameters<typeof worker.fetch>[1];
+    const res = await worker.fetch(new Request(`http://kiwi/kv/${fresh()}`, { method: "PUT", body: new Uint8Array(1001) }), small);
     expect(res.status).toBe(413);
   });
 

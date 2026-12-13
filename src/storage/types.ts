@@ -23,6 +23,14 @@ export interface BlobStore {
   putBlob(path: string, body: ArrayBuffer): Promise<{ etag: string }>;
   /** null when the blob does not exist. */
   getBlob(path: string): Promise<ArrayBuffer | null>;
+  /**
+   * Stores a stream of exactly `length` bytes without buffering it. The
+   * stream must come from a FixedLengthStream: S3 and R2 both need the
+   * length up front.
+   */
+  putBlobStream(path: string, body: ReadableStream<Uint8Array>, length: number): Promise<{ etag: string }>;
+  /** The blob's bytes as a stream; null when it does not exist. */
+  getBlobStream(path: string): Promise<ReadableStream<Uint8Array> | null>;
   /** Deleting a missing blob is not an error. */
   deleteBlobs(paths: string[]): Promise<void>;
 

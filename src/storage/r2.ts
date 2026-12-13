@@ -21,6 +21,17 @@ export class R2BlobStore implements BlobStore {
     return obj ? obj.arrayBuffer() : null;
   }
 
+  async putBlobStream(path: string, body: ReadableStream<Uint8Array>, _length: number) {
+    const obj = await this.bucket.put(path, body);
+    if (!obj) throw new Error("r2 put returned no object");
+    return { etag: obj.etag };
+  }
+
+  async getBlobStream(path: string) {
+    const obj = await this.bucket.get(path);
+    return obj ? (obj.body as ReadableStream<Uint8Array>) : null;
+  }
+
   async deleteBlobs(paths: string[]) {
     for (let i = 0; i < paths.length; i += 1000) await this.bucket.delete(paths.slice(i, i + 1000));
   }

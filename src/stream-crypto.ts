@@ -1,0 +1,186 @@
+/**
+ * Chunked AES-256-GCM for values that are streamed rather than buffered.
+ *
+ * The single-shot format in crypto.ts needs the whole value in memory (its
+ * one tag covers every byte), so streamed values use this one, in the style
+ * of Tink's streaming AEAD and age's STREAM construction:
+ *
+ *   header  = version(1) ‖ chunkSize(4, BE) ‖ salt(16) ‖ noncePrefix(7)   (28 bytes)
+ *   chunk i = AES-GCM(objectKey, nonce = noncePrefix ‖ i(4, BE) ‖ last(1),
+ *                     plaintext[i·chunkSize … +chunkSize], aad = header)
+ *
+ * - objectKey = HKDF-SHA256(ENCRYPTION_KEY, salt, "kiwi stream v1"): every
+ *   object gets its own key, so nonces can never repeat across objects.
+ * - The counter in the nonce stops chunks being reordered or dropped; the
+ *   last-chunk flag stops the value being cut short at a chunk boundary.
+ * - The header is the AAD of every chunk, so it cannot be altered either.
+ *
+ * The ciphertext length is known from the plaintext length up front
+ * (streamCipherSize), which is what S3 and R2 need to accept a stream.
+ */
+
+export const STREAM_FORMAT_VERSION = 1;
+export const HEADER_SIZE = 1 + 4 + 16 + 7;
+export const TAG_SIZE = 16;
+export const DEFAULT_CHUNK_SIZE = 64 * 1024;
+const MIN_CHUNK = 1024;
+const MAX_CHUNK = 16 * 1024 * 1024;
+const INFO = new TextEncoder().encode("kiwi stream v1");
+
+export const chunkCount = (size: number, chunkSize: number) => Math.max(1, Math.ceil(size / chunkSize));
+
+/** Stored (encrypted) size of a plaintext of `size` bytes. */
+export const streamCipherSize = (size: number, chunkSize = DEFAULT_CHUNK_SIZE) =>
+  HEADER_SIZE + size + TAG_SIZE * chunkCount(size, chunkSize);
+
+let hkdfCache: { raw: string; key: Promise<CryptoKey> } | null = null;
+
+function masterKey(rawBase64: string): Promise<CryptoKey> {
+  if (hkdfCache?.raw === rawBase64) return hkdfCache.key;
+  const bytes = Uint8Array.from(atob(rawBase64.trim()), (c) => c.charCodeAt(0));
+  if (bytes.byteLength !== 32) throw new Error("ENCRYPTION_KEY must decode to exactly 32 bytes (AES-256)");
+  const key = crypto.subtle.importKey("raw", bytes, "HKDF", false, ["deriveKey"]);
+  hkdfCache = { raw: rawBase64, key };
+  return key;
+}
+
+async function objectKey(rawBase64: string, salt: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt, info: INFO },
+    await masterKey(rawBase64),
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+function nonce(prefix: Uint8Array, index: number, last: boolean): Uint8Array {
+  const n = new Uint8Array(12);
+  n.set(prefix, 0);
+  new DataView(n.buffer).setUint32(7, index);
+  n[11] = last ? 1 : 0;
+  return n;
+}
+
+/**
+ * Encrypts a plaintext stream of exactly `size` bytes. Errors if the input
+ * turns out longer or shorter than `size`.
+ */
+export async function encryptStream(
+  rawKey: string,
+  size: number,
+  chunkSize = DEFAULT_CHUNK_SIZE,
+): Promise<TransformStream<Uint8Array, Uint8Array>> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const prefix = crypto.getRandomValues(new Uint8Array(7));
+  const header = new Uint8Array(HEADER_SIZE);
+  header[0] = STREAM_FORMAT_VERSION;
+  new DataView(header.buffer).setUint32(1, chunkSize);
+  header.set(salt, 5);
+  header.set(prefix, 21);
+  const key = await objectKey(rawKey, salt);
+
+  const pending = new Uint8Array(chunkSize);
+  let fill = 0;
+  let seen = 0;
+  let index = 0;
+  let headerSent = false;
+
+  const emit = async (ctrl: TransformStreamDefaultController<Uint8Array>, plain: Uint8Array, last: boolean) => {
+    const ct = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: nonce(prefix, index, last), additionalData: header },
+      key,
+      plain,
+    );
+    ctrl.enqueue(new Uint8Array(ct));
+    index++;
+  };
+
+  return new TransformStream<Uint8Array, Uint8Array>({
+    async transform(input, ctrl) {
+      if (!headerSent) {
+        ctrl.enqueue(header);
+        headerSent = true;
+      }
+      let off = 0;
+      while (off < input.byteLength) {
+        const take = Math.min(chunkSize - fill, input.byteLength - off);
+        pending.set(input.subarray(off, off + take), fill);
+        fill += take;
+        off += take;
+        seen += take;
+        if (seen > size) throw new Error("stream is longer than its declared size");
+        if (fill === chunkSize) {
+          await emit(ctrl, pending.slice(0, fill), seen === size);
+          fill = 0;
+        }
+      }
+    },
+    async flush(ctrl) {
+      if (!headerSent) ctrl.enqueue(header);
+      if (seen !== size) throw new Error("stream is shorter than its declared size");
+      // A final partial chunk, or the single empty chunk of a zero-length value.
+      if (fill > 0 || index === 0) await emit(ctrl, pending.slice(0, fill), true);
+    },
+  });
+}
+
+/** Decrypts a stream written by encryptStream for a plaintext of `size` bytes. */
+export function decryptStream(rawKey: string, size: number): TransformStream<Uint8Array, Uint8Array> {
+  let buf = new Uint8Array(0);
+  let header: Uint8Array | null = null;
+  let key: CryptoKey | null = null;
+  let prefix: Uint8Array;
+  let chunkSize = 0;
+  let total = 0;
+  let index = 0;
+
+  const append = (data: Uint8Array) => {
+    const next = new Uint8Array(buf.byteLength + data.byteLength);
+    next.set(buf, 0);
+    next.set(data, buf.byteLength);
+    buf = next;
+  };
+
+  const expected = (i: number) =>
+    (i === total - 1 ? size - (total - 1) * chunkSize : chunkSize) + TAG_SIZE;
+
+  const drain = async (ctrl: TransformStreamDefaultController<Uint8Array>) => {
+    if (!header) {
+      if (buf.byteLength < HEADER_SIZE) return;
+      header = buf.slice(0, HEADER_SIZE);
+      buf = buf.slice(HEADER_SIZE);
+      const view = new DataView(header.buffer);
+      if (header[0] !== STREAM_FORMAT_VERSION) throw new Error(`unknown stream format version ${header[0]}`);
+      chunkSize = view.getUint32(1);
+      if (chunkSize < MIN_CHUNK || chunkSize > MAX_CHUNK) throw new Error("invalid stream chunk size");
+      prefix = header.slice(21, 28);
+      key = await objectKey(rawKey, header.slice(5, 21));
+      total = chunkCount(size, chunkSize);
+    }
+    while (index < total && buf.byteLength >= expected(index)) {
+      const len = expected(index);
+      const last = index === total - 1;
+      const plain = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: nonce(prefix, index, last), additionalData: header },
+        key!,
+        buf.subarray(0, len),
+      );
+      buf = buf.slice(len);
+      ctrl.enqueue(new Uint8Array(plain));
+      index++;
+    }
+    if (index === total && buf.byteLength > 0) throw new Error("stream has data after its final chunk");
+  };
+
+  return new TransformStream<Uint8Array, Uint8Array>({
+    async transform(input, ctrl) {
+      append(input);
+      await drain(ctrl);
+    },
+    async flush(ctrl) {
+      await drain(ctrl);
+      if (!header || index !== total) throw new Error("stream is truncated");
+    },
+  });
+}

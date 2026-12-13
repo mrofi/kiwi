@@ -36,7 +36,7 @@ export default defineConfig({
                   S3_SECRET_ACCESS_KEY: process.env.KIWI_S3_SECRET_ACCESS_KEY ?? "minioadmin",
                 }),
               ],
-              test: { name: "s3", include: ["test/api.test.ts", "test/storage.test.ts"] },
+              test: { name: "s3", include: ["test/api.test.ts", "test/storage.test.ts", "test/streaming.test.ts"] },
             },
             {
               // The production shape: default on R2, "id" on an S3 service

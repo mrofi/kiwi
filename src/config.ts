@@ -14,6 +14,8 @@ export type KiwiEnv = Omit<Env, "BUCKET"> & {
   S3_SESSION_TOKEN?: string;
   /** Bearer token required on /kv routes; unset disables the check. */
   AUTH_TOKEN?: string;
+  /** Optional var: bytes above which values stream (default 1 MiB, max 31 MiB). */
+  STREAM_THRESHOLD?: string;
   /** "true" serves /kv without a token when AUTH_TOKEN is unset. Off by default. */
   ALLOW_ANONYMOUS?: string;
   /** Base64 32-byte key; set enables AES-256-GCM at-rest encryption. */
@@ -28,7 +30,14 @@ export type KiwiEnv = Omit<Env, "BUCKET"> & {
 
 export interface Settings {
   maxVersions: number;
+  /** Largest value accepted at all (streamed or not). */
   maxValueSize: number;
+  /**
+   * Values larger than this stream between client, Durable Object and
+   * storage instead of being buffered; the client must send Content-Length.
+   * At most RPC_MAX_BUFFERED, since a buffered value crosses one RPC call.
+   */
+  streamThreshold: number;
   cacheMaxValueSize: number;
   /** How long a deleted key keeps its history before it is purged; null = forever. */
   deletedRetentionMs: number | null;
@@ -65,11 +74,17 @@ function retention(raw: unknown): number | null {
   return Number.isFinite(days) && days >= 0 ? days * DAY_MS : 30 * DAY_MS;
 }
 
+/** Workers RPC caps one argument or return value at 32 MiB; keep headroom for framing. */
+export const RPC_MAX_BUFFERED = 31 * 1024 * 1024;
+
 export function settings(env: KiwiEnv): Settings {
+  const streamThreshold = Math.min(int(env.STREAM_THRESHOLD, 1024 * 1024), RPC_MAX_BUFFERED);
   return {
     maxVersions: Math.max(1, int(env.MAX_VERSIONS, 10)),
-    maxValueSize: int(env.MAX_VALUE_SIZE, 10 * 1024 * 1024),
-    cacheMaxValueSize: int(env.CACHE_MAX_VALUE_SIZE, 256 * 1024),
+    maxValueSize: int(env.MAX_VALUE_SIZE, 100 * 1024 * 1024),
+    streamThreshold,
+    // Only buffered values are cached, so the cache limit can't exceed the threshold.
+    cacheMaxValueSize: Math.min(int(env.CACHE_MAX_VALUE_SIZE, 256 * 1024), streamThreshold),
     deletedRetentionMs: retention(env.DELETED_KEY_RETENTION_DAYS),
   };
 }

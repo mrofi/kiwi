@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { type KiwiEnv, settings } from "./config";
 import { decrypt, encrypt, importKey } from "./crypto";
+import { decryptStream, encryptStream, streamCipherSize } from "./stream-crypto";
 import { newVersionId } from "./ids";
 import { blobStore, DEFAULT_PROFILE, versionPath } from "./storage";
 
@@ -14,9 +15,14 @@ export interface EntryMeta {
   profile: string;
 }
 
+/** Exactly one of value (buffered, small) or stream (large) is set. */
 export interface Entry extends EntryMeta {
-  value: ArrayBuffer;
+  value?: ArrayBuffer;
+  stream?: ReadableStream<Uint8Array>;
 }
+
+/** How a version's bytes are stored: plain, single-shot GCM (Go-compatible) or chunked GCM. */
+type StoredAs = "plain" | "gcm" | "gcm-stream";
 
 /** Field names match the Go kv-store's JSON, so clients can switch backends. */
 export interface ObjectVersion {
@@ -52,6 +58,7 @@ type Row = {
   updated_at: number;
   deleted: number;
   storage_profile: string;
+  enc: StoredAs;
 };
 
 const toMeta = (r: Row): EntryMeta => ({
@@ -105,7 +112,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         content_type TEXT,
         updated_at   INTEGER NOT NULL,
         deleted      INTEGER NOT NULL DEFAULT 0,
-        storage_profile TEXT NOT NULL DEFAULT 'default'
+        storage_profile TEXT NOT NULL DEFAULT 'default',
+        enc          TEXT    NOT NULL DEFAULT 'plain'
       )`);
     this.hasTable = true;
   }
@@ -151,23 +159,49 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     return this.env.ENCRYPTION_KEY ? importKey(this.env.ENCRYPTION_KEY) : null;
   }
 
+  private rawKey(): string {
+    if (!this.env.ENCRYPTION_KEY) throw new Error("this version is encrypted but ENCRYPTION_KEY is not set");
+    return this.env.ENCRYPTION_KEY;
+  }
+
+  private precondition(opts: PutOptions): PutResult | null {
+    const current = this.live();
+    if (opts.ifNoneMatch && current) return { ok: false, reason: "precondition", current: toMeta(current) };
+    if (opts.ifMatch !== undefined && current?.version_id !== opts.ifMatch) {
+      return { ok: false, reason: "precondition", current: current ? toMeta(current) : null };
+    }
+    return null;
+  }
+
+  /** Records a stored version, then does the housekeeping shared by both write paths. */
+  private async commit(key: string, row: Row): Promise<PutResult> {
+    this.ensureTable();
+    this.sql.exec(
+      "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted, storage_profile, enc) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+      row.version_id, row.etag, row.size, row.content_type, row.updated_at, row.storage_profile, row.enc,
+    );
+    // The write is committed once the row exists; the marker and pruning
+    // are housekeeping, so their failure must not turn a success into a 500.
+    await this.housekeep(
+      () => this.markers.putMarker({ key, versionId: row.version_id, size: row.size, updatedAt: row.updated_at }),
+      () => this.prune(key, settings(this.env).maxVersions),
+    );
+    return { ok: true, entry: toMeta(row) };
+  }
+
+  /** Buffered write, for values up to STREAM_THRESHOLD. Encrypted in the Go-compatible format. */
   async put(key: string, value: ArrayBuffer, opts: PutOptions = {}): Promise<PutResult> {
     return this.serialize(async () => {
-      const current = this.live();
-      if (opts.ifNoneMatch && current) return { ok: false, reason: "precondition", current: toMeta(current) };
-      if (opts.ifMatch !== undefined && current?.version_id !== opts.ifMatch) {
-        return { ok: false, reason: "precondition", current: current ? toMeta(current) : null };
-      }
+      const refused = this.precondition(opts);
+      if (refused) return refused;
 
-      const cfg = settings(this.env);
       const versionId = newVersionId();
       const ck = await this.cipherKey();
       const stored = ck ? await encrypt(ck, value) : value;
       const profile = this.home(opts.profile);
       const { etag } = await blobStore(this.env, profile).putBlob(versionPath(key, versionId), stored);
 
-      this.ensureTable();
-      const row: Row = {
+      const result = await this.commit(key, {
         version_id: versionId,
         etag,
         size: value.byteLength,
@@ -175,24 +209,59 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         updated_at: Date.now(),
         deleted: 0,
         storage_profile: profile,
-      };
-      this.sql.exec(
-        "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted, storage_profile) VALUES (?, ?, ?, ?, ?, 0, ?)",
-        row.version_id, row.etag, row.size, row.content_type, row.updated_at, row.storage_profile,
-      );
-      this.hot = value.byteLength <= cfg.cacheMaxValueSize ? { versionId, value } : null;
-
-      // The write is committed once the row exists; the marker and pruning
-      // are housekeeping, so their failure must not turn a success into a 500.
-      await this.housekeep(
-        () => this.markers.putMarker({ key, versionId, size: row.size, updatedAt: row.updated_at }),
-        () => this.prune(key, cfg.maxVersions),
-      );
-      return { ok: true, entry: toMeta(row) };
+        enc: ck ? "gcm" : "plain",
+      });
+      this.hot = value.byteLength <= settings(this.env).cacheMaxValueSize ? { versionId, value } : null;
+      return result;
     });
   }
 
-  /** Latest live value, or the given version; null when absent or a delete marker. */
+  /**
+   * Streaming write, for values above STREAM_THRESHOLD: the bytes flow from
+   * the client through this object to storage without being held in
+   * memory, encrypted chunk by chunk when ENCRYPTION_KEY is set. `size` is
+   * the request's Content-Length; a body of any other length fails.
+   */
+  async putStream(key: string, body: ReadableStream<Uint8Array>, size: number, opts: PutOptions = {}): Promise<PutResult> {
+    return this.serialize(async () => {
+      const refused = this.precondition(opts);
+      if (refused) {
+        await body.cancel().catch(() => {});
+        return refused;
+      }
+
+      const versionId = newVersionId();
+      const encrypted = !!this.env.ENCRYPTION_KEY;
+      const storedSize = encrypted ? streamCipherSize(size) : size;
+      const source = encrypted ? body.pipeThrough(await encryptStream(this.rawKey(), size)) : body;
+      const fixed = new FixedLengthStream(storedSize);
+      const profile = this.home(opts.profile);
+
+      const [{ etag }] = await Promise.all([
+        blobStore(this.env, profile).putBlobStream(versionPath(key, versionId), fixed.readable, storedSize),
+        source.pipeTo(fixed.writable),
+      ]);
+
+      this.hot = null; // streamed values are never cached, and the cached one is no longer latest
+      return this.commit(key, {
+        version_id: versionId,
+        etag,
+        size,
+        content_type: opts.contentType ?? null,
+        updated_at: Date.now(),
+        deleted: 0,
+        storage_profile: profile,
+        enc: encrypted ? "gcm-stream" : "plain",
+      });
+    });
+  }
+
+  /**
+   * Latest live value, or the given version; null when absent or a delete
+   * marker. Versions above STREAM_THRESHOLD come back as a stream, except
+   * single-shot encrypted ones, which can only be decrypted whole (they were
+   * written buffered, so they always fit).
+   */
   async get(key: string, versionId?: string): Promise<Entry | null> {
     const row = versionId
       ? !this.hasTable
@@ -203,23 +272,41 @@ export class KeyObject extends DurableObject<KiwiEnv> {
 
     if (this.hot?.versionId === row.version_id) return { ...toMeta(row), value: this.hot.value };
 
-    let value = await blobStore(this.env, row.storage_profile).getBlob(versionPath(key, row.version_id));
+    const store = blobStore(this.env, row.storage_profile);
+    const path = versionPath(key, row.version_id);
+    const cfg = settings(this.env);
+
+    if (row.enc === "gcm-stream" || (row.enc === "plain" && row.size > cfg.streamThreshold)) {
+      const raw = await store.getBlobStream(path);
+      if (!raw) return null;
+      const stream = row.enc === "gcm-stream" ? raw.pipeThrough(decryptStream(this.rawKey(), row.size)) : raw;
+      return { ...toMeta(row), stream };
+    }
+
+    let value = await store.getBlob(path);
     // Pruned between the index read and the fetch; the caller sees "gone".
     if (!value) return null;
-    const ck = await this.cipherKey();
-    if (ck) value = await decrypt(ck, value);
+    if (row.enc === "gcm") {
+      const ck = await this.cipherKey();
+      if (!ck) this.rawKey(); // throws the explanatory error
+      value = await decrypt(ck!, value);
+    }
 
     const latest = this.latest();
-    if (latest?.version_id === row.version_id && value.byteLength <= settings(this.env).cacheMaxValueSize) {
+    if (latest?.version_id === row.version_id && value.byteLength <= cfg.cacheMaxValueSize) {
       this.hot = { versionId: row.version_id, value };
     }
     return { ...toMeta(row), value };
   }
 
-  /** Metadata of the live value, without its bytes. */
-  async head(): Promise<EntryMeta | null> {
-    const r = this.live();
-    return r ? toMeta(r) : null;
+  /** Metadata of the live value (or of a given version), without touching storage. */
+  async head(versionId?: string): Promise<EntryMeta | null> {
+    const r = versionId
+      ? this.hasTable
+        ? (this.sql.exec<Row>("SELECT * FROM versions WHERE version_id = ?", versionId).toArray()[0] ?? null)
+        : null
+      : this.live();
+    return r && !r.deleted ? toMeta(r) : null;
   }
 
   async versions(): Promise<ObjectVersion[]> {

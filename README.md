@@ -67,9 +67,16 @@ Every request for a key is routed to that key's Durable Object, so:
   Indonesia on AWS Jakarta and everything else on R2. Its Durable Object is
   created there and its bytes stay in that region's bucket. See
   [Regions](#regions).
-- **Optional encryption at rest** (`ENCRYPTION_KEY`). Values are encrypted
-  with AES-256-GCM, stored as `nonce‖ciphertext‖tag`. This is
-  byte-compatible with the Go `EncryptedS3Store`.
+- **Large values stream** (`STREAM_THRESHOLD`, `MAX_VALUE_SIZE`). Values
+  over 1 MiB flow from the client through the Durable Object to storage,
+  and back, without being held in memory. The Worker spends almost no CPU
+  on them, and they can go up to 100 MB by default, past the 32 MiB limit
+  of Workers RPC. See [Large values](#large-values).
+- **Optional encryption at rest** (`ENCRYPTION_KEY`). Small values are
+  encrypted with AES-256-GCM, stored as `nonce‖ciphertext‖tag`. This is
+  byte-compatible with the Go `EncryptedS3Store`. Streamed values use a
+  chunked AES-256-GCM format, so they can be encrypted without being
+  buffered.
 - **Bearer auth, required by default** (`AUTH_TOKEN`). Workers URLs are
   public, so without a token `/kv` answers `503` until you set
   `AUTH_TOKEN` (or explicitly opt out with `ALLOW_ANONYMOUS=true`). The
@@ -81,7 +88,7 @@ Every request for a key is routed to that key's Durable Object, so:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `PUT` | `/kv/{key}` | Create or update. Accepts `If-Match` and `If-None-Match: *` |
+| `PUT` | `/kv/{key}` | Create or update. Accepts `If-Match` and `If-None-Match: *`. Values over `STREAM_THRESHOLD` need `Content-Length`; without it the answer is `411` |
 | `GET` | `/kv/{key}` | Get the latest value |
 | `GET` | `/kv/{key}?version={id}` | Get a specific historical version |
 | `HEAD` | `/kv/{key}` | Get the latest version's headers only |
@@ -108,13 +115,64 @@ curl -H "$AUTH"        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 | Name | Kind | Default | Purpose |
 |---|---|---|---|
 | `MAX_VERSIONS` | var | `10` | Most versions kept per key, delete markers included |
-| `MAX_VALUE_SIZE` | var | `10485760` (10 MiB) | Largest `PUT` body allowed, in bytes. Larger bodies get `413` |
-| `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from storage |
+| `MAX_VALUE_SIZE` | var | `104857600` (100 MB) | Largest value allowed, in bytes. Larger bodies get `413`. Your Cloudflare plan's request-body limit also applies (100 MB on Free and Pro) |
+| `STREAM_THRESHOLD` | var | `1048576` (1 MiB) | Values larger than this stream instead of being buffered. At most 31 MiB |
+| `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from storage. Capped at `STREAM_THRESHOLD` |
 | `DELETED_KEY_RETENTION_DAYS` | var | `30` | Days a deleted key keeps its history before it is purged. `never` keeps it forever |
 | `LOCATION_HINT` | var | *(empty)* | Region where a key's Durable Object is created on first use: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. Empty means near the first request. Unknown values are logged and ignored |
 | `AUTH_TOKEN` | secret | *(unset)* | Bearer token required on `/kv` routes. If unset, `/kv` answers `503` |
 | `ALLOW_ANONYMOUS` | var | `false` | `true` serves `/kv` without a token when `AUTH_TOKEN` is unset. Only for private networks or throwaway use |
 | `ENCRYPTION_KEY` | secret | *(unset)* | Base64-encoded 32-byte key (`openssl rand -base64 32`) |
+
+## Large values
+
+A `PUT` whose `Content-Length` is over `STREAM_THRESHOLD` (1 MiB by default)
+is never buffered. The Worker passes the request body to the key's Durable
+Object as a stream, and the object pipes it to R2 or S3 at a fixed length.
+A `GET` of such a version streams back the same way, with its
+`Content-Length`.
+
+- **Little Worker CPU.** Streaming is done natively rather than in
+  JavaScript, so value size shouldn't be limited by the free plan's 10 ms
+  of CPU per request. This hasn't yet been measured in production.
+- **Past the RPC limit.** A buffered value crosses one Workers RPC call,
+  which is capped at 32 MiB. Streams aren't subject to that cap, so the
+  limit becomes `MAX_VALUE_SIZE` and your plan's request-body size.
+- **`Content-Length` is required.** S3 and R2 need the length before an
+  upload starts. A body over the threshold sent without one (chunked
+  transfer) gets `411 Length Required`. Small bodies without a length are
+  still buffered as before.
+- **Not cached.** Streamed values are never held in the Durable Object's
+  memory, so every read of one goes to storage.
+- **Streaming errors can't change the status code.** A `GET` that fails
+  partway, for example on a tampered encrypted chunk, has already sent
+  `200`. The connection is cut, and the client sees a short read rather
+  than an error status.
+
+### Chunked encryption
+
+With `ENCRYPTION_KEY` set, streamed values are stored in this format
+(`src/stream-crypto.ts`):
+
+```
+header  = version(1) ‖ chunkSize(4) ‖ salt(16) ‖ noncePrefix(7)          28 bytes
+chunk i = AES-256-GCM(objectKey, nonce = noncePrefix ‖ i(4) ‖ last(1),
+                      64 KiB of plaintext, aad = header)                 +16-byte tag each
+objectKey = HKDF-SHA256(ENCRYPTION_KEY, salt, "kiwi stream v1")
+```
+
+- **Each object gets its own key** from a random salt, so nonces can't
+  repeat across objects.
+- **Chunks can't be swapped, dropped or cut off.** The chunk counter and
+  the last-chunk flag in each nonce make decryption fail if they are.
+- **The header can't be changed.** It is authenticated with every chunk.
+- **Overhead is about 0.02%:** 28 bytes plus 16 bytes per 64 KiB. The
+  stored size is known in advance, which streaming to S3 and R2 needs.
+- **Each version records its format.** Its row says `plain`, `gcm` or
+  `gcm-stream`, so reads never guess.
+- **Not readable by the Go kv-store.** Values written by the buffered
+  path keep the Go-compatible format; the Go version has no reader for
+  the chunked one.
 
 ## Storage backends
 
