@@ -14,6 +14,8 @@ export type KiwiEnv = Omit<Env, "BUCKET"> & {
   S3_SESSION_TOKEN?: string;
   /** Bearer token required on /kv routes; unset disables the check. */
   AUTH_TOKEN?: string;
+  /** "true" serves /kv without a token when AUTH_TOKEN is unset. Off by default. */
+  ALLOW_ANONYMOUS?: string;
   /** Base64 32-byte key; set enables AES-256-GCM at-rest encryption. */
   ENCRYPTION_KEY?: string;
   /** Optional var; see LOCATION_HINTS. Location hint of the default profile. */

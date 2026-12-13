@@ -22,13 +22,17 @@ function entryHeaders(e: EntryMeta): Headers {
   return h;
 }
 
-async function authorized(req: Request, env: KiwiEnv): Promise<boolean> {
-  if (!env.AUTH_TOKEN) return true;
+/**
+ * Secure by default: a Worker URL is public, so with no AUTH_TOKEN the /kv
+ * routes refuse every request unless ALLOW_ANONYMOUS is explicitly "true".
+ */
+function authorize(req: Request, env: KiwiEnv): "ok" | "denied" | "unconfigured" {
+  if (!env.AUTH_TOKEN) return env.ALLOW_ANONYMOUS?.trim().toLowerCase() === "true" ? "ok" : "unconfigured";
   const got = req.headers.get("Authorization") ?? "";
   const enc = new TextEncoder();
   const a = enc.encode(got);
   const b = enc.encode(`Bearer ${env.AUTH_TOKEN}`);
-  return a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b);
+  return a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b) ? "ok" : "denied";
 }
 
 /** Strips the quotes and weak prefix from an If-Match value; we accept the bare version id too. */
@@ -162,7 +166,12 @@ export default {
       }
 
       if (path === "/kv" || path === "/kv/" || path.startsWith("/kv/")) {
-        if (!(await authorized(req, env))) {
+        const auth = authorize(req, env);
+        if (auth === "unconfigured") {
+          console.error("kiwi: refusing /kv requests: set the AUTH_TOKEN secret, or ALLOW_ANONYMOUS=true for an open store");
+          return text(503, "kiwi is not configured: set AUTH_TOKEN (or ALLOW_ANONYMOUS=true)");
+        }
+        if (auth === "denied") {
           return text(401, "unauthorized", { "WWW-Authenticate": 'Bearer realm="kiwi"' });
         }
         const rest = path.slice("/kv/".length);

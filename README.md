@@ -10,6 +10,12 @@ the same HTTP API with the same headers and JSON field names, so a client
 can switch between them. It also stores encrypted values in the same
 AES-256-GCM layout.
 
+> [!NOTE]
+> **Status: early.** The test suite runs in Cloudflare's local runtime
+> against simulated R2 and a real MinIO server. Kiwi hasn't yet run in
+> production on Cloudflare, AWS S3 or other providers. Try it on
+> non-critical data first.
+
 ## How it works
 
 ```
@@ -64,8 +70,10 @@ Every request for a key is routed to that key's Durable Object, so:
 - **Optional encryption at rest** (`ENCRYPTION_KEY`). Values are encrypted
   with AES-256-GCM, stored as `nonce‖ciphertext‖tag`. This is
   byte-compatible with the Go `EncryptedS3Store`.
-- **Optional bearer auth** (`AUTH_TOKEN`) on `/kv` routes. The token is
-  compared in constant time.
+- **Bearer auth, required by default** (`AUTH_TOKEN`). Workers URLs are
+  public, so without a token `/kv` answers `503` until you set
+  `AUTH_TOKEN` (or explicitly opt out with `ALLOW_ANONYMOUS=true`). The
+  token is compared in constant time.
 - **Content-Type is kept.** The `Content-Type` sent with a `PUT` is
   returned on `GET`.
 
@@ -88,10 +96,11 @@ Responses carry `X-Version-Id`, `X-ETag` (the storage backend's etag for the sto
 contain `/`, and must be at most 512 bytes. Percent-encode it in the path.
 
 ```bash
-curl -X PUT  https://kiwi.example.workers.dev/kv/user_1.name -d 'Alice'
-curl         https://kiwi.example.workers.dev/kv/user_1.name
-curl -X PUT  https://kiwi.example.workers.dev/kv/user_1.name -H 'If-Match: <versionId>' -d 'New'
-curl        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
+AUTH="Authorization: Bearer $KIWI_TOKEN"
+curl -H "$AUTH" -X PUT  https://kiwi.example.workers.dev/kv/user_1.name -d 'Alice'
+curl -H "$AUTH"         https://kiwi.example.workers.dev/kv/user_1.name
+curl -H "$AUTH" -X PUT  https://kiwi.example.workers.dev/kv/user_1.name -H 'If-Match: <versionId>' -d 'New'
+curl -H "$AUTH"        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 ```
 
 ## Configuration
@@ -103,7 +112,8 @@ curl        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 | `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from storage |
 | `DELETED_KEY_RETENTION_DAYS` | var | `30` | Days a deleted key keeps its history before it is purged. `never` keeps it forever |
 | `LOCATION_HINT` | var | *(empty)* | Region where a key's Durable Object is created on first use: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. Empty means near the first request. Unknown values are logged and ignored |
-| `AUTH_TOKEN` | secret | *(unset)* | Bearer token required on `/kv` routes. Unset means no auth |
+| `AUTH_TOKEN` | secret | *(unset)* | Bearer token required on `/kv` routes. If unset, `/kv` answers `503` |
+| `ALLOW_ANONYMOUS` | var | `false` | `true` serves `/kv` without a token when `AUTH_TOKEN` is unset. Only for private networks or throwaway use |
 | `ENCRYPTION_KEY` | secret | *(unset)* | Base64-encoded 32-byte key (`openssl rand -base64 32`) |
 
 ## Storage backends
@@ -225,7 +235,7 @@ The behaviour to know about:
 ```bash
 pnpm install
 npx wrangler r2 bucket create kiwi
-npx wrangler secret put AUTH_TOKEN        # recommended: a Workers URL is public
+npx wrangler secret put AUTH_TOKEN        # required: e.g. openssl rand -base64 32
 npx wrangler secret put ENCRYPTION_KEY    # optional
 pnpm run deploy
 ```
@@ -233,6 +243,7 @@ pnpm run deploy
 ## Develop
 
 ```bash
+echo "ALLOW_ANONYMOUS=true" > .dev.vars   # local only; .dev.vars is gitignored
 pnpm dev          # local worker with simulated R2 and Durable Objects
 pnpm test         # vitest in workerd; a second project runs with auth + encryption on
 pnpm test:s3      # the API and storage tests against a throwaway MinIO container

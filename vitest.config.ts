@@ -27,6 +27,7 @@ export default defineConfig({
               plugins: [
                 worker({
                   MAX_VERSIONS: "3",
+                  ALLOW_ANONYMOUS: "true",
                   STORAGE_BACKEND: "s3",
                   S3_ENDPOINT: process.env.KIWI_S3_ENDPOINT,
                   S3_BUCKET: process.env.KIWI_S3_BUCKET ?? "kiwi-test",
@@ -44,6 +45,7 @@ export default defineConfig({
                 worker(
                   {
                     MAX_VERSIONS: "3",
+                    ALLOW_ANONYMOUS: "true",
                     STORAGE_PROFILES: {
                       default: { backend: "r2", binding: "BUCKET" },
                       id: {
@@ -66,7 +68,7 @@ export default defineConfig({
           ]
         : []),
       {
-        plugins: [worker({ MAX_VERSIONS: "3", ...regions }, ["BUCKET", "BUCKET_ID"])],
+        plugins: [worker({ MAX_VERSIONS: "3", ALLOW_ANONYMOUS: "true", ...regions }, ["BUCKET", "BUCKET_ID"])],
         test: { name: "default", include: ["test/*.test.ts"] },
       },
       {

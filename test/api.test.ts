@@ -136,3 +136,15 @@ describe("kv", () => {
     expect(all.keys.map((k) => k.Key)).toEqual([prefix + "a", prefix + "c"]);
   });
 });
+
+describe("secure by default", () => {
+  it("refuses /kv with 503 when neither AUTH_TOKEN nor ALLOW_ANONYMOUS is set", async () => {
+    const { default: worker } = await import("../src/index");
+    const { env } = await import("cloudflare:workers");
+    const locked = { ...env, ALLOW_ANONYMOUS: undefined, AUTH_TOKEN: undefined } as unknown as Parameters<typeof worker.fetch>[1];
+    const res = await worker.fetch(new Request("http://kiwi/kv/anything"), locked);
+    expect(res.status).toBe(503);
+    expect(await res.text()).toMatch(/AUTH_TOKEN/);
+    expect((await worker.fetch(new Request("http://kiwi/healthz"), locked)).status).toBe(200);
+  });
+});

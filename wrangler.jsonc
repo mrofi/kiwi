@@ -51,7 +51,8 @@
     //   { "country": ["ID"], "profile": "id" }
     // ]
   }
-  // Secrets (optional), set with `wrangler secret put`:
-  //   AUTH_TOKEN      bearer token required on /kv routes
+  // Secrets, set with `wrangler secret put`:
+  //   AUTH_TOKEN      bearer token required on /kv routes. Without it /kv
+  //                   answers 503, unless the var ALLOW_ANONYMOUS is "true".
   //   ENCRYPTION_KEY  base64 32-byte AES-256-GCM key for at-rest encryption
 }
