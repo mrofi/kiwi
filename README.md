@@ -453,10 +453,12 @@ pnpm typecheck
 - **Per-key throughput.** One Durable Object handles roughly 1k requests
   per second. Spread hot traffic across several keys rather than one.
 - **Listing can briefly lag a write.** The write is committed once the
-  Durable Object's SQLite row exists. The marker that listing reads is
-  updated right after that, as best-effort housekeeping. If the marker
-  update fails, it is logged and corrected by the next write to the key.
-  `GET` is never affected.
+  Durable Object's SQLite row exists, and Kiwi replies then. The marker
+  that listing reads, and pruning of old versions, are done just after the
+  reply, before the key's next write starts. A new key can therefore be
+  missing from `GET /kv?prefix=` for a few tens of milliseconds after its
+  `PUT` returns. If the marker update fails, it is logged and corrected by
+  the next write to the key. `GET` of the key itself is never affected.
 - **SQLite usage on the free plan.** Measured with SQLite's own row
   counters: a write is 1 row written, and 2 when it also prunes an old
   version. A key's first write costs up to 3 rows, because it also creates

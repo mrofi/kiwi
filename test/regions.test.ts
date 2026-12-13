@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { KiwiEnv } from "../src/config";
 import type { KeyObject } from "../src/key-object";
 import { profileLocationHint, routeFor } from "../src/storage";
-import { rawBlob } from "./helpers";
+import { rawBlob, settle } from "./helpers";
 
 let n = 0;
 const fresh = (base = "rg") => `${base}-${Date.now()}-${n++}`;
@@ -48,6 +48,7 @@ describe("routing new keys to a storage profile", () => {
     const prefix = fresh("mix") + ".";
     await put(prefix + "here", "1", { country: "US" });
     await put(prefix + "there", "2", { country: "ID" });
+    await settle(prefix + "here", prefix + "there");
     const list = (await (await call(`/kv?prefix=${encodeURIComponent(prefix)}`)).json()) as { keys: Array<{ Key: string }> };
     expect(list.keys.map((k) => k.Key)).toEqual([prefix + "here", prefix + "there"]);
   });
@@ -57,6 +58,7 @@ describe("routing new keys to a storage profile", () => {
     const stub = env.KEYS.getByName(key) as DurableObjectStub<KeyObject>;
     const first = (await put(key, "0", { country: "ID" })).headers.get("X-Version-Id")!;
     for (let i = 1; i < 4; i++) await put(key, String(i));
+    await stub.settle();
     expect(await rawBlob(`ver/${key}/${first}`, "id")).toBeNull(); // pruned (MAX_VERSIONS=3)
 
     const last = (await (await call(`/kv/${key}/versions`)).json()) as Array<{ VersionID: string }>;

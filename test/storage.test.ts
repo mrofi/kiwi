@@ -25,6 +25,7 @@ async function rowsWritten(key: string, fn: (inst: KeyObject) => Promise<unknown
     };
     try {
       await fn(inst);
+      await inst.settle(); // count the deferred housekeeping too
     } finally {
       inst.sql = state.storage.sql;
     }
@@ -96,5 +97,68 @@ describe("cleanup of deleted keys", () => {
     await runDurableObjectAlarm(stub);
     expect(new TextDecoder().decode((await stub.get(key))!.value)).toBe("back");
     expect((await stub.versions()).length).toBe(3);
+  });
+});
+
+describe("housekeeping after the reply", () => {
+  /**
+   * Makes marker updates wait for `gate`, recording the order of events.
+   * The store object is shared, so the patch is removed after each test.
+   */
+  async function slowMarkers(key: string, gate: Promise<void>, log: string[]): Promise<() => Promise<void>> {
+    const patch = (inst: unknown, on: boolean) => {
+      const store = (inst as { markers: { putMarker: (m: unknown) => Promise<void> } }).markers as any;
+      if (!on) return void delete store.putMarker;
+      const original = store.putMarker.bind(store);
+      store.putMarker = async (m: unknown) => {
+        log.push("marker start");
+        await gate;
+        await original(m);
+        log.push("marker done");
+      };
+    };
+    await runInDurableObject<KeyObject, void>(stubFor(key), (inst) => patch(inst, true));
+    return () => runInDurableObject<KeyObject, void>(stubFor(key), (inst) => patch(inst, false));
+  }
+
+  it("answers a write before its marker is updated", async () => {
+    const key = fresh();
+    let open!: () => void;
+    const log: string[] = [];
+    const restore = await slowMarkers(key, new Promise<void>((r) => (open = r)), log);
+    try {
+      expect((await stubFor(key).put(key, bytes("v1"))).ok).toBe(true);
+      log.push("replied");
+      // The value is readable before the marker exists.
+      expect(new TextDecoder().decode((await stubFor(key).get(key))!.value)).toBe("v1");
+      open();
+      await stubFor(key).settle();
+      expect(log).toEqual(["marker start", "replied", "marker done"]);
+    } finally {
+      open();
+      await restore();
+    }
+  });
+
+  it("does not start the next write until the previous one's housekeeping is done", async () => {
+    const key = fresh();
+    let open!: () => void;
+    const log: string[] = [];
+    const restore = await slowMarkers(key, new Promise<void>((r) => (open = r)), log);
+    try {
+      await stubFor(key).put(key, bytes("v1"));
+      const second = stubFor(key).put(key, bytes("v2")).then(() => log.push("second replied"));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(log).toEqual(["marker start"]); // the second write is still queued
+      open();
+      await second;
+      await stubFor(key).settle();
+      // Marker updates never overlap: each finishes before the next begins.
+      expect(log.filter((e) => e.startsWith("marker"))).toEqual(["marker start", "marker done", "marker start", "marker done"]);
+      expect(log).toContain("second replied");
+    } finally {
+      open();
+      await restore();
+    }
   });
 });

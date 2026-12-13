@@ -122,10 +122,29 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     this.hasTable = true;
   }
 
+  /**
+   * Runs writes one at a time. Housekeeping a write defers (listing marker,
+   * pruning) runs after its caller has had the reply but before the next
+   * write starts, so a slow marker update can never overwrite a newer one.
+   */
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.writes.then(fn, fn);
-    this.writes = run.catch(() => {});
+    this.writes = run.catch(() => {}).then(() => this.runDeferred());
+    this.ctx.waitUntil(this.writes);
     return run;
+  }
+
+  private deferred: Array<() => Promise<unknown>> = [];
+
+  private async runDeferred(): Promise<void> {
+    const steps = this.deferred;
+    this.deferred = [];
+    if (steps.length) await this.housekeep(...steps);
+  }
+
+  /** Resolves once every queued write and its housekeeping has finished. */
+  async settle(): Promise<void> {
+    await this.writes;
   }
 
   private latest(): Row | null {
@@ -184,9 +203,10 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted, storage_profile, enc) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
       row.version_id, row.etag, row.size, row.content_type, row.updated_at, row.storage_profile, row.enc,
     );
-    // The write is committed once the row exists; the marker and pruning
-    // are housekeeping, so their failure must not turn a success into a 500.
-    await this.housekeep(
+    // The write is committed once the row exists. The marker and pruning are
+    // housekeeping: they run after the reply, and their failure never turns
+    // a success into a 500.
+    this.deferred.push(
       () => this.markers.putMarker({ key, versionId: row.version_id, size: row.size, updatedAt: row.updated_at }),
       () => this.prune(key, settings(this.env).maxVersions),
     );
@@ -356,7 +376,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         this.ctx.storage.kv.put("key", key);
         await this.ctx.storage.setAlarm(now + retention);
       }
-      await this.housekeep(
+      this.deferred.push(
         () => this.markers.deleteMarker(key),
         () => this.prune(key, settings(this.env).maxVersions),
       );

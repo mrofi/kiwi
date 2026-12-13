@@ -1,6 +1,6 @@
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { rawBlob } from "./helpers";
+import { rawBlob, settle } from "./helpers";
 
 let n = 0;
 const fresh = (base = "key") => `${base}-${Date.now()}-${n++}`;
@@ -65,6 +65,7 @@ describe("kv", () => {
     const key = fresh();
     const first = (await put(key, "0")).headers.get("X-Version-Id")!;
     for (let i = 1; i < 5; i++) await put(key, String(i));
+    await settle(key);
     const versions = (await (await call(`/kv/${key}/versions`)).json()) as unknown[];
     expect(versions).toHaveLength(3);
     expect(await rawBlob(`ver/${key}/${first}`)).toBeNull();
@@ -118,6 +119,7 @@ describe("kv", () => {
     const odd = [prefix + "a b+c", prefix + "x&y<z>'\"", prefix + "ünï(cø)dé*!", prefix + "%41~"];
     for (const k of odd) expect((await put(k, k)).status).toBe(200);
     for (const k of odd) expect(await (await call(`/kv/${encodeURIComponent(k)}`)).text()).toBe(k);
+    await settle(...odd);
     const list = (await (await call(`/kv?prefix=${encodeURIComponent(prefix)}`)).json()) as { keys: Array<{ Key: string }> };
     expect(list.keys.map((k) => k.Key).sort()).toEqual([...odd].sort());
   });
@@ -126,6 +128,7 @@ describe("kv", () => {
     const prefix = fresh("list") + ".";
     for (const k of ["a", "b", "c"]) await put(prefix + k, k);
     await call(`/kv/${prefix}b`, { method: "DELETE" });
+    await settle(prefix + "a", prefix + "b", prefix + "c");
 
     const page1 = (await (await call(`/kv?prefix=${encodeURIComponent(prefix)}&limit=1`)).json()) as {
       keys: Array<{ Key: string; Size: number }>;
