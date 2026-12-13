@@ -230,6 +230,87 @@ The behaviour to know about:
   charges for data transferred out to the internet, Cloudflare included.
   Only reads that miss the Durable Object's memory cache transfer data.
 
+## Cost
+
+Estimates against Cloudflare's published prices as of December 2026 (the
+Workers Paid plan, $5/month minimum). They compare three setups:
+
+- **Workers KV** — Cloudflare's own key-value store, accessed from a Worker.
+- **Kiwi + R2** — the default setup.
+- **Kiwi + S3** — Cloudflare's side only. The S3 provider's own charges
+  vary too much to include. On IDrive e2, for example, operations are free
+  and storage is a flat monthly fee.
+
+### Price per million operations
+
+A Worker request is charged in every setup ($0.30 per million after the
+included 10M), so it's left out here.
+
+| Operation | Workers KV | Kiwi + R2 | Kiwi + S3 (Cloudflare only) |
+|---|---|---|---|
+| Read | $0.50 (10M/month free) | $0.15: one Durable Object request (1M/month free). Plus $0.36 per million that miss the in-memory cache (10M/month free) | $0.15 |
+| Write | $5.00 (1M/month free) | $9.15: 2 R2 writes at $4.50 each (1M/month free) plus $0.15 | $0.15, plus up to 2 SQLite rows at $1.00 per million (50M/month free) |
+| Delete | $5.00 | $0.15 (R2 deletes are free) | $0.15 |
+| List page | $5.00 | $4.50 | $0 (one call to the S3 provider) |
+| Storage per GB-month | $0.50 (1 GB free) | $0.0185 (10 GB free), multiplied by the versions kept | provider's price |
+| Per key | — | about 8 KB of SQLite (5 GB free, then $0.20/GB-month) | same |
+
+### Monthly estimates
+
+| Scenario | Writes | Reads | Data | Keys | Workers KV | Kiwi + R2 | Kiwi + S3 (Cloudflare only) |
+|---|---|---|---|---|---|---|---|
+| Small | 300K | 3M | 1 GB | 100K | **$5.00** | $5.34 | $5.34 |
+| Medium | 1M | 10M | 1 GB | 100K | **$5.30** | $11.30 | $6.80 |
+| Read-heavy | 1M | 100M | 1 GB | 100K | $77.30 | $51.80 | **$47.30** |
+| Write-heavy | 10M | 20M | 10 GB | 1M | $65.50 | $101.38 | **$15.88** |
+| Large | 10M | 100M | 100 GB | 1M | $174.50 | $139.04 | **$51.88** |
+
+Assumptions:
+
+- 10% of Kiwi reads miss the Durable Object's memory cache and go to
+  storage.
+- Each Kiwi write costs 2 SQLite rows, the worst case. It's 1 row when no
+  old version is pruned.
+- Deletes and list calls aren't included.
+- Workers CPU (about $0–2 at these volumes) is about the same for all three
+  setups, so it's left out.
+- Durable Object duration stays within the included 400,000 GB-s in every
+  scenario.
+- "Data" is what's stored. For Kiwi that includes kept versions, up to
+  `MAX_VERSIONS` × the live data.
+
+How to read these:
+
+- **Workers KV is cheapest when the data is small and writes are rare.** The
+  first million writes are included, and Kiwi + R2 pays $4.50 per million R2
+  writes after its free million, two per `PUT`.
+- **Kiwi wins on reads.** KV charges $0.50 per million reads; Kiwi charges
+  $0.15, and the memory cache keeps most reads off storage.
+- **Write-heavy and large workloads favour Kiwi + S3.** Its Cloudflare
+  side costs only $0.15 per million writes plus SQLite rows, and the 1M
+  keys add only about $0.53/month of SQLite storage. Add your provider's
+  bill to the figures above.
+- **The comparison isn't feature for feature.** KV keeps only the latest
+  value, reads can be up to about 60 seconds stale, and it accepts at most
+  1 write per second per key. Kiwi is strongly consistent, keeps version
+  history and supports compare-and-swap. KV reads, however, are cached in
+  every Cloudflare location, while a Kiwi key lives in one place.
+
+### Free plan, per day
+
+| | Workers KV | Kiwi + R2 | Kiwi + S3 (Cloudflare only) |
+|---|---|---|---|
+| Reads | 100,000 | 100,000 (Workers requests) | 100,000 (Workers requests) |
+| Writes | **1,000** | about 16,600 (R2's 1M writes a month ÷ 2 per `PUT`) | about 50,000–100,000 (SQLite's 100,000 rows a day) |
+| Storage | 1 GB | 10 GB in R2, plus about 600,000 keys in SQLite | about 600,000 keys in SQLite, plus the provider's storage |
+
+Each Kiwi request counts against both the Workers and the Durable Object
+limit of 100,000 a day. Sources:
+[Workers and Durable Objects pricing](https://developers.cloudflare.com/workers/platform/pricing/),
+[R2 pricing](https://developers.cloudflare.com/r2/pricing/),
+[KV pricing](https://developers.cloudflare.com/kv/platform/pricing/).
+Prices change, so check the current pages before relying on these numbers.
+
 ## Deploy
 
 ```bash
