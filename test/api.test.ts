@@ -1,0 +1,128 @@
+import { env, exports } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+
+let n = 0;
+const fresh = (base = "key") => `${base}-${Date.now()}-${n++}`;
+const call = (path: string, init?: RequestInit) => exports.default.fetch(`http://kiwi${path}`, init);
+const put = (key: string, body: BodyInit, headers?: HeadersInit) =>
+  call(`/kv/${encodeURIComponent(key)}`, { method: "PUT", body, headers });
+
+describe("health", () => {
+  it("healthz and readyz are 200", async () => {
+    expect((await call("/healthz")).status).toBe(200);
+    expect((await call("/readyz")).status).toBe(200);
+  });
+});
+
+describe("kv", () => {
+  it("puts, gets and returns version headers", async () => {
+    const key = fresh();
+    const res = await put(key, "hello", { "Content-Type": "text/plain" });
+    expect(res.status).toBe(200);
+    const vid = res.headers.get("X-Version-Id")!;
+    expect(vid).toMatch(/^[0-9a-f]{28}$/);
+
+    const got = await call(`/kv/${key}`);
+    expect(got.status).toBe(200);
+    expect(await got.text()).toBe("hello");
+    expect(got.headers.get("X-Version-Id")).toBe(vid);
+    expect(got.headers.get("Content-Type")).toBe("text/plain");
+    expect(got.headers.get("X-Updated-At")).toMatch(/^\d{4}-/);
+  });
+
+  it("404s on a missing key", async () => {
+    expect((await call(`/kv/${fresh()}`)).status).toBe(404);
+  });
+
+  it("rejects bad keys", async () => {
+    expect((await call("/kv/a%2Fb")).status).toBe(400);
+    expect((await put("x".repeat(513), "v")).status).toBe(400);
+  });
+
+  it("keeps history readable by version id", async () => {
+    const key = fresh();
+    const v1 = (await put(key, "one")).headers.get("X-Version-Id")!;
+    await put(key, "two");
+    expect(await (await call(`/kv/${key}`)).text()).toBe("two");
+    expect(await (await call(`/kv/${key}?version=${v1}`)).text()).toBe("one");
+
+    const versions = (await (await call(`/kv/${key}/versions`)).json()) as Array<{ VersionID: string; IsDeleteMarker: boolean }>;
+    expect(versions.map((v) => v.VersionID)[1]).toBe(v1);
+  });
+
+  it("delete leaves a marker and history", async () => {
+    const key = fresh();
+    const v1 = (await put(key, "gone soon")).headers.get("X-Version-Id")!;
+    expect((await call(`/kv/${key}`, { method: "DELETE" })).status).toBe(204);
+    expect((await call(`/kv/${key}`)).status).toBe(404);
+    expect(await (await call(`/kv/${key}?version=${v1}`)).text()).toBe("gone soon");
+    const versions = (await (await call(`/kv/${key}/versions`)).json()) as Array<{ IsDeleteMarker: boolean }>;
+    expect(versions[0].IsDeleteMarker).toBe(true);
+  });
+
+  it("prunes to MAX_VERSIONS (3 in tests) and removes the R2 blobs", async () => {
+    const key = fresh();
+    const first = (await put(key, "0")).headers.get("X-Version-Id")!;
+    for (let i = 1; i < 5; i++) await put(key, String(i));
+    const versions = (await (await call(`/kv/${key}/versions`)).json()) as unknown[];
+    expect(versions).toHaveLength(3);
+    expect(await env.BUCKET.head(`ver/${key}/${first}`)).toBeNull();
+    expect((await call(`/kv/${key}?version=${first}`)).status).toBe(404);
+  });
+
+  it("supports compare-and-swap with If-Match and create-only with If-None-Match", async () => {
+    const key = fresh();
+    const v1 = (await put(key, "a", { "If-None-Match": "*" })).headers.get("X-Version-Id")!;
+    expect((await put(key, "again", { "If-None-Match": "*" })).status).toBe(412);
+
+    expect((await put(key, "b", { "If-Match": `"${v1}"` })).status).toBe(200);
+    const stale = await put(key, "c", { "If-Match": v1 });
+    expect(stale.status).toBe(412);
+    expect(await (await call(`/kv/${key}`)).text()).toBe("b");
+  });
+
+  it("serializes concurrent CAS writes: exactly one wins", async () => {
+    const key = fresh();
+    const v1 = (await put(key, "start")).headers.get("X-Version-Id")!;
+    const results = await Promise.all(Array.from({ length: 5 }, (_, i) => put(key, `w${i}`, { "If-Match": v1 })));
+    expect(results.filter((r) => r.status === 200)).toHaveLength(1);
+    expect(results.filter((r) => r.status === 412)).toHaveLength(4);
+  });
+
+  it("answers 304 to a matching If-None-Match on GET", async () => {
+    const key = fresh();
+    const v1 = (await put(key, "x")).headers.get("X-Version-Id")!;
+    expect((await call(`/kv/${key}`, { headers: { "If-None-Match": `"${v1}"` } })).status).toBe(304);
+  });
+
+  it("413s on values over MAX_VALUE_SIZE", async () => {
+    const res = await put(fresh(), new Uint8Array(10 * 1024 * 1024 + 1));
+    expect(res.status).toBe(413);
+  });
+
+  it("serves values larger than the hot-cache limit from R2", async () => {
+    const key = fresh();
+    const big = new Uint8Array(300 * 1024).fill(7);
+    await put(key, big);
+    const got = new Uint8Array(await (await call(`/kv/${key}`)).arrayBuffer());
+    expect(got.byteLength).toBe(big.byteLength);
+    expect(got[got.byteLength - 1]).toBe(7);
+  });
+
+  it("lists live keys by prefix with a cursor", async () => {
+    const prefix = fresh("list") + ".";
+    for (const k of ["a", "b", "c"]) await put(prefix + k, k);
+    await call(`/kv/${prefix}b`, { method: "DELETE" });
+
+    const page1 = (await (await call(`/kv?prefix=${encodeURIComponent(prefix)}&limit=1`)).json()) as {
+      keys: Array<{ Key: string; Size: number }>;
+      cursor: string | null;
+    };
+    expect(page1.keys.map((k) => k.Key)).toEqual([prefix + "a"]);
+    expect(page1.keys[0].Size).toBe(1);
+    expect(page1.cursor).not.toBeNull();
+
+    const all = (await (await call(`/kv/?prefix=${encodeURIComponent(prefix)}`)).json()) as { keys: Array<{ Key: string }> };
+    expect(all.keys.map((k) => k.Key)).toEqual([prefix + "a", prefix + "c"]);
+  });
+});
