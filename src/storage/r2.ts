@@ -54,6 +54,11 @@ export class R2BlobStore implements BlobStore {
     return { prefixes: res.delimitedPrefixes, cursor: res.truncated ? res.cursor : null };
   }
 
+  async listPaths(prefix: string, cursor: string | undefined, limit: number) {
+    const res = await this.bucket.list({ prefix, cursor, limit });
+    return { paths: res.objects.map((o) => o.key), cursor: res.truncated ? res.cursor : null };
+  }
+
   async listMarkers(prefix: string, cursor: string | undefined, limit: number, ns = ""): Promise<MarkerPage> {
     const dir = markerDir(ns);
     const page = await this.bucket.list({ prefix: dir + prefix, cursor, limit, include: ["customMetadata"] });

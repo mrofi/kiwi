@@ -73,6 +73,12 @@ export interface BlobStore {
     limit: number,
   ): Promise<{ prefixes: string[]; cursor: string | null }>;
 
+  /**
+   * Object paths starting with `prefix` (at any depth), sorted, one page at
+   * a time. For callers that keep their own files in the bucket.
+   */
+  listPaths(prefix: string, cursor: string | undefined, limit: number): Promise<{ paths: string[]; cursor: string | null }>;
+
   /** Throws when the backend cannot be reached or refuses our credentials. */
   ping(): Promise<void>;
 }

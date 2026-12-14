@@ -31,7 +31,7 @@ export const ownerProblem = (owner: unknown): string | null =>
 
 export type KeyInfo = { id: string; owner: string; name: string | null; createdAt: string };
 export type OwnerInfo = { owner: string; limit: number | null; keys: number; createdAt: string };
-export type Holder = { owner: string; limit: number | null };
+export type Holder = { id: string; owner: string; limit: number | null };
 
 const MEMORY_TTL = 30_000;
 const MISS_TTL = 5_000; // short: a key made a moment ago should work almost at once
@@ -94,12 +94,12 @@ export class ApiKeys extends DurableObject<KiwiEnv> {
 
   lookup(hash: string): Holder | null {
     const row = this.ctx.storage.sql
-      .exec<{ owner: string; storage_limit: number | null }>(
-        "SELECT k.owner, o.storage_limit FROM keys k JOIN owners o ON o.owner = k.owner WHERE k.hash = ?",
+      .exec<{ id: string; owner: string; storage_limit: number | null }>(
+        "SELECT k.id, k.owner, o.storage_limit FROM keys k JOIN owners o ON o.owner = k.owner WHERE k.hash = ?",
         hash,
       )
       .toArray()[0];
-    return row ? { owner: row.owner, limit: row.storage_limit } : null;
+    return row ? { id: row.id, owner: row.owner, limit: row.storage_limit } : null;
   }
 
   /** Adds a key; creates its owner if new. A given limit (null = none) replaces the owner's. */

@@ -187,6 +187,11 @@ export class S3BlobStore implements BlobStore {
     return { prefixes, cursor: next };
   }
 
+  async listPaths(prefix: string, cursor: string | undefined, limit: number) {
+    const { paths, next } = await this.list(prefix, cursor, limit);
+    return { paths, cursor: next };
+  }
+
   async listMarkers(prefix: string, cursor: string | undefined, limit: number, ns = ""): Promise<MarkerPage> {
     const dir = markerDir(ns);
     const { paths, next } = await this.list(dir + prefix, cursor, limit);

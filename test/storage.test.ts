@@ -190,4 +190,23 @@ describe("listing keys that have versions (for rekey)", () => {
     expect(new Set(seen).size).toBe(seen.length); // each key once, though some have several versions
     for (const k of keys) expect(seen).toContain(k);
   });
+
+  it("lists the files under a prefix, a page at a time", async () => {
+    const { blobStore } = await import("../src/storage");
+    const store = blobStore(env as any);
+    const dir = `_test-files-${Date.now()}/`;
+    const names = ["a/1", "a/2", "b/1", "c"];
+    for (const n of names) await store.putBlob(dir + n, new TextEncoder().encode(n).buffer as ArrayBuffer);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await store.listPaths(dir, cursor, 3);
+      expect(page.paths.length).toBeLessThanOrEqual(3);
+      seen.push(...page.paths);
+      cursor = page.cursor ?? undefined;
+    } while (cursor);
+    expect(seen).toEqual(names.map((n) => dir + n));
+    expect((await store.listPaths(`${dir}a/`, undefined, 10)).paths).toEqual([`${dir}a/1`, `${dir}a/2`]);
+    await store.deleteBlobs(seen);
+  });
 });
