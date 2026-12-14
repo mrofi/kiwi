@@ -32,18 +32,6 @@ export type KiwiEnv = Omit<Env, "BUCKET"> & {
    * it, /admin is off.
    */
   ADMIN_TOKEN?: string;
-  /** Optional secret: Clerk secret key (sk_…). Turns on Clerk API keys (ak_…) as bearer tokens. */
-  CLERK_SECRET_KEY?: string;
-  /** Optional var: Clerk Backend API base URL (default https://api.clerk.com). */
-  CLERK_API_URL?: string;
-  /**
-   * Optional var: name of the Clerk metadata field holding a user's (or
-   * organization's) storage limit, e.g. "KIWI_MAX_LIMIT". Read from private
-   * metadata, then public; never unsafe metadata, which users can edit.
-   */
-  CLERK_STORAGE_LIMIT_KEY?: string;
-  /** Optional var: limit for accounts without that field, e.g. "100MB". Unset: no limit. */
-  CLERK_DEFAULT_STORAGE_LIMIT?: string;
   /** Optional var; see LOCATION_HINTS. Location hint of the default profile. */
   LOCATION_HINT?: string;
   /** JSON (object or string): named storage profiles; see storage/index.ts. */

@@ -30,7 +30,7 @@ client ──► Worker (router, auth, size limits)
            ├─ memory: latest value (hot cache, never stale)
            └─ R2 / S3: ver/<key>/<versionId>  immutable version bytes
                       kv/<key>                empty marker, only while live (for listing)
-                      <user_id>/ver/…, <user_id>/kv/…   the same, for each Clerk user
+                      <owner>/ver/…, <owner>/kv/…   the same, for each API key owner
 ```
 
 Every request for a key is routed to that key's Durable Object, so:
@@ -83,12 +83,11 @@ Every request for a key is routed to that key's Durable Object, so:
   [Encryption](#encryption).
 - **Bearer auth, required by default** (`AUTH_TOKEN`). Workers URLs are
   public, so without a token `/kv` answers `503` until you set
-  `AUTH_TOKEN` or `CLERK_SECRET_KEY` (or explicitly opt out with
+  `AUTH_TOKEN` or `ADMIN_TOKEN` (or explicitly opt out with
   `ALLOW_ANONYMOUS=true`). The token is compared in constant time.
-- **Clerk API keys, per-user storage** (`CLERK_SECRET_KEY`). Users of your
-  Clerk app can call Kiwi with their own Clerk API key. Each gets a private
-  namespace under their user id, and a storage limit read from their Clerk
-  metadata. See [Clerk users](#clerk-users).
+- **API keys with per-owner storage and limits.** You make keys with
+  `/admin/keys`. Each key belongs to an owner, who gets a private namespace
+  and an optional storage limit. See [API keys](#api-keys).
 - **Content-Type is kept.** The `Content-Type` sent with a `PUT` is
   returned on `GET`.
 
@@ -103,8 +102,9 @@ Every request for a key is routed to that key's Durable Object, so:
 | `GET` | `/kv/{key}/versions` | Version history, newest first |
 | `DELETE` | `/kv/{key}` | Delete. Leaves a delete marker; history stays |
 | `GET` | `/kv?prefix=&cursor=&limit=` | List live keys: `{ keys: [{Key, Size, LastModified, VersionID}], cursor }` |
-| `GET` | `/usage` | Clerk callers: `{ subject, used, limit }` in bytes. `404` for other callers |
+| `GET` | `/usage` | API key callers: `{ owner, used, limit }` in bytes. `404` for other callers |
 | `POST` | `/admin/rekey?mode=&profile=&cursor=` | Re-key stored versions (`ADMIN_TOKEN`); see [Rotating the master key](#rotating-the-master-key) |
+| | `/admin/keys`, `/admin/owners` | Manage API keys and storage limits (`ADMIN_TOKEN`); see [API keys](#api-keys) |
 | `GET` | `/healthz` | Liveness |
 | `GET` | `/readyz` | Readiness: `200` if the storage backend is reachable, `503` if not |
 
@@ -130,15 +130,11 @@ curl -H "$AUTH"        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 | `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from storage. Capped at `STREAM_THRESHOLD` |
 | `DELETED_KEY_RETENTION_DAYS` | var | `30` | Days a deleted key keeps its history before it is purged. `never` keeps it forever |
 | `LOCATION_HINT` | var | *(empty)* | Region where a key's Durable Object is created on first use: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. Empty means near the first request. Unknown values are logged and ignored |
-| `AUTH_TOKEN` | secret | *(unset)* | Bearer token required on `/kv` routes. If unset, `/kv` answers `503` |
+| `AUTH_TOKEN` | secret | *(unset)* | Bearer token for the shared namespace on `/kv` routes. If neither it nor `ADMIN_TOKEN` is set, `/kv` answers `503` |
 | `ALLOW_ANONYMOUS` | var | `false` | `true` serves `/kv` without a token when `AUTH_TOKEN` is unset. Only for private networks or throwaway use |
 | `ENCRYPTION_KEY` | secret | *(unset)* | Master key: base64-encoded 32 bytes (`openssl rand -base64 32`). Turns on encryption for new writes |
 | `ENCRYPTION_KEYS_PREVIOUS` | secret | *(unset)* | Earlier master keys, comma-separated, kept only during a [rotation](#rotating-the-master-key) |
-| `CLERK_SECRET_KEY` | secret | *(unset)* | Your Clerk secret key (`sk_…`). Accepts Clerk API keys (`ak_…`) as bearer tokens |
-| `CLERK_STORAGE_LIMIT_KEY` | var | *(unset)* | Clerk metadata field with each user's storage limit, e.g. `KIWI_MAX_LIMIT` |
-| `CLERK_DEFAULT_STORAGE_LIMIT` | var | *(unset: no limit)* | Limit for users without that field, e.g. `100MB` |
-| `CLERK_API_URL` | var | `https://api.clerk.com` | Clerk Backend API base URL |
-| `ADMIN_TOKEN` | secret | *(unset)* | Bearer token for `/admin/rekey`. Separate from `AUTH_TOKEN`, so data clients can't start a re-encryption. Without it, admin endpoints are off |
+| `ADMIN_TOKEN` | secret | *(unset)* | Bearer token for `/admin/*`: API keys, storage limits and re-keying. Separate from `AUTH_TOKEN`, so data clients can't make keys or start a re-encryption. Without it, admin endpoints are off |
 
 ## Large values
 
@@ -194,60 +190,60 @@ objectKey = HKDF-SHA256(ENCRYPTION_KEY, salt, "kiwi stream v1")
   `env-stream` (or, for values written before envelope encryption, `gcm`
   or `gcm-stream`), so reads never guess.
 
-## Clerk users
+## API keys
 
-With `CLERK_SECRET_KEY` set, Kiwi accepts
-[Clerk API keys](https://clerk.com/docs/guides/development/machine-auth/api-keys)
-(enable them in the Clerk Dashboard). A user creates a key in your app and
-calls Kiwi with it:
+Besides the single `AUTH_TOKEN`, you can give out API keys, each with its
+own storage. Keys are made and removed by you, with `ADMIN_TOKEN`:
 
 ```bash
-curl -X PUT -H "Authorization: Bearer ak_…" --data-binary @notes.txt https://…/kv/notes
+A="Authorization: Bearer $KIWI_ADMIN_TOKEN"
+
+# Make a key for an owner (and set the owner's limit). The secret is shown once.
+curl -X POST -H "$A" https://…/admin/keys -d '{"owner":"alice","name":"laptop","limit":"5GB"}'
+# → {"id":"key_9c1e…","owner":"alice","name":"laptop","createdAt":"…","secret":"kiwi_6Jx…"}
+
+curl -H "$A" https://…/admin/keys                 # all keys (never secrets); ?owner=alice for one owner
+curl -X DELETE -H "$A" https://…/admin/keys/key_9c1e…
+curl -H "$A" https://…/admin/owners               # owners with limit, keys and bytes used
+curl -X PUT -H "$A" https://…/admin/owners/alice -d '{"limit":"10GB"}'   # or {"limit": null} for none
 ```
 
-- **Each user has a private namespace.** `/kv/notes` from user `user_123`
-  is stored under `user_123/` in the bucket (`user_123/ver/notes/…`), in
-  its own Durable Object. Users can't see or reach each other's keys,
-  including through listing. Keys owned by an organization's API key go
-  under `org_…/`. `AUTH_TOKEN` keeps working for the shared namespace,
-  which Clerk users can't reach.
-- **Verification is cached for 60 seconds.** Kiwi calls Clerk's
-  `POST /v1/api_keys/verify` for a key it hasn't seen lately. A revoked key
-  can keep working for up to a minute. Rejections are cached for 10
-  seconds. If Clerk can't be reached, requests get `503`, not `401`.
+The owner then uses the key like `AUTH_TOKEN`:
+`curl -H "Authorization: Bearer kiwi_6Jx…" https://…/kv/notes`.
+
+- **Each owner has a private namespace.** `/kv/notes` from Alice's key is
+  stored under `alice/` in the bucket (`alice/ver/notes/…`), in its own
+  Durable Object. Owners can't see or reach each other's keys, including
+  through listing, and can't reach the shared namespace of `AUTH_TOKEN`.
+  An owner can have several keys, which share its data and its limit.
+- **Owner names** are 1–64 letters, digits, `_` or `-`. `ver` and `kv` are
+  taken by the shared namespace's folders.
+- **Only hashes are stored.** Kiwi keeps a SHA-256 hash of each key in one
+  Durable Object (`API_KEYS`), never the key itself. A lost key can't be
+  shown again: make a new one and delete the old.
+- **Changes take effect within 30 seconds.** Each Worker isolate remembers
+  a key for 30 s, so a deleted key or a changed limit can take that long to
+  reach every request. A busy key costs at most one registry lookup per
+  isolate every 30 s.
 
 ### Storage limits
 
-Set `CLERK_STORAGE_LIMIT_KEY` to the name of a metadata field, for example
-`KIWI_MAX_LIMIT`, and set it on a user in Clerk:
-
-```json
-{ "KIWI_MAX_LIMIT": "500MB" }
-```
-
-- **Where it's read.** Kiwi reads the field from the user's (or
-  organization's) **private metadata**, then public metadata. It never
-  reads unsafe metadata, which users can edit from the browser.
 - **The value.** A number of bytes, or a size such as `500MB`, `1.5GB` or
-  `10GiB` (KB/MB/GB/TB are powers of 1000, KiB/MiB/GiB/TiB of 1024).
-- **Missing or invalid.** Users without the field get
-  `CLERK_DEFAULT_STORAGE_LIMIT`, or no limit if that isn't set either. A
-  value that isn't a size refuses that user's writes with `500` rather than
-  being treated as unlimited.
-- **What counts.** Every version a user keeps: history up to
+  `10GiB` (KB/MB/GB/TB are powers of 1000, KiB/MiB/GiB/TiB of 1024), or
+  `null` for no limit. New owners have no limit.
+- **What counts.** Every version an owner keeps: history up to
   `MAX_VERSIONS`, plus deleted keys still within their retention period.
   Space comes back as old versions are pruned and deleted keys are purged.
   Lower `MAX_VERSIONS` to make a limit go further.
 - **When it's full.** A write that would go over gets `507 Insufficient
   Storage`, with `X-Storage-Used` and `X-Storage-Limit` headers. It's
-  refused before the upload is read.
-- **Exact under concurrency.** Each user's usage is kept in its own Durable
+  refused before the upload is read. `GET /usage` shows the owner where
+  they stand.
+- **Exact under concurrency.** Each owner's usage is kept in its own Durable
   Object (`USAGE`), and a write reserves its size before uploading, so
   parallel uploads can't overshoot together.
-- **Limit changes apply within 5 minutes,** which is how long they are
-  cached.
-- **Cost.** A Clerk user's write also writes one row to their usage
-  counter, so it counts as 2 SQLite rows instead of 1.
+- **Cost.** An owner's write also writes one row to their usage counter,
+  so it counts as 2 SQLite rows instead of 1.
 
 ## Encryption
 

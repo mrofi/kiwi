@@ -15,13 +15,16 @@
   "durable_objects": {
     "bindings": [
       { "name": "KEYS", "class_name": "KeyObject" },
-      // Storage used per Clerk user or organization (see src/usage.ts).
-      { "name": "USAGE", "class_name": "UsageObject" }
+      // Storage used per API key owner (see src/usage.ts).
+      { "name": "USAGE", "class_name": "UsageObject" },
+      // The API key registry (see src/apikeys.ts).
+      { "name": "API_KEYS", "class_name": "ApiKeys" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["KeyObject"] },
-    { "tag": "v2", "new_sqlite_classes": ["UsageObject"] }
+    { "tag": "v2", "new_sqlite_classes": ["UsageObject"] },
+    { "tag": "v3", "new_sqlite_classes": ["ApiKeys"] }
   ],
 
   "vars": {

@@ -4,9 +4,9 @@ import type { KiwiEnv } from "./config";
 export type Reservation = { ok: true } | { ok: false; used: number; limit: number };
 
 /**
- * Storage used by one Clerk user or organization: the plaintext bytes of
+ * Storage used by one API key owner: the plaintext bytes of
  * every version it keeps (history and deleted keys still in retention
- * included), across all its keys. One object per subject.
+ * included), across all its keys. One object per owner.
  *
  * A write reserves its size before uploading, so parallel writes can't
  * overshoot the limit together; the key's object then commits the

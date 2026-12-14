@@ -1,13 +1,15 @@
 import { type KiwiEnv, settings } from "./config";
 import type { EntryMeta, KeyObject, RekeyResult } from "./key-object";
 import type { BlobStore } from "./storage";
-import { BadLimit, ClerkUnavailable, isClerkKey, storageLimit, verifyApiKey } from "./clerk";
+import { adminRegistry, clearKeyCache, createKey, isApiKey, lookupKey, ownerProblem } from "./apikeys";
 import { encryptionOn, keyring } from "./envelope";
 import { blobStore, joinKey, nsDir, profileLocationHint, profileNames, routeFor, VERSION_PREFIX } from "./storage";
+import { parseSize } from "./size";
 import { validateKey } from "./validate";
 
 export { KeyObject } from "./key-object";
 export { UsageObject } from "./usage";
+export { ApiKeys } from "./apikeys";
 
 const text = (status: number, body: string, headers?: HeadersInit) =>
   new Response(body ? body + "\n" : null, { status, headers: { "Content-Type": "text/plain; charset=utf-8", ...headers } });
@@ -27,28 +29,28 @@ function entryHeaders(e: EntryMeta): Headers {
 }
 
 /**
- * Secure by default: a Worker URL is public, so with no AUTH_TOKEN the /kv
- * routes refuse every request unless ALLOW_ANONYMOUS is explicitly "true".
- */
-/**
  * Who a /kv request is from:
  * - AUTH_TOKEN, or anonymous when ALLOW_ANONYMOUS is "true": the shared namespace
- * - a Clerk API key (ak_…), when CLERK_SECRET_KEY is set: its subject's own namespace
+ * - an API key (kiwi_…) made with /admin/keys: its owner's own namespace
+ *
+ * Secure by default: a Worker URL is public, so with neither AUTH_TOKEN nor
+ * ADMIN_TOKEN (which makes API keys) the /kv routes refuse every request
+ * unless ALLOW_ANONYMOUS is explicitly "true".
  */
-type Caller = { ns: ""; subject?: undefined } | { ns: string; subject: string };
+type Caller = { ns: ""; owner?: undefined } | { ns: string; owner: string; limit: number | null };
 
 async function authenticate(req: Request, env: KiwiEnv): Promise<Caller | Response> {
   const anonymous = env.ALLOW_ANONYMOUS?.trim().toLowerCase() === "true";
-  if (!env.AUTH_TOKEN && !env.CLERK_SECRET_KEY && !anonymous) {
-    console.error("kiwi: refusing /kv requests: set AUTH_TOKEN or CLERK_SECRET_KEY, or ALLOW_ANONYMOUS=true for an open store");
-    return text(503, "kiwi is not configured: set AUTH_TOKEN or CLERK_SECRET_KEY (or ALLOW_ANONYMOUS=true)");
+  if (!env.AUTH_TOKEN && !env.ADMIN_TOKEN && !anonymous) {
+    console.error("kiwi: refusing /kv requests: set AUTH_TOKEN or ADMIN_TOKEN, or ALLOW_ANONYMOUS=true for an open store");
+    return text(503, "kiwi is not configured: set AUTH_TOKEN or ADMIN_TOKEN (or ALLOW_ANONYMOUS=true)");
   }
   const header = req.headers.get("Authorization");
   if (env.AUTH_TOKEN && bearerIs(req, env.AUTH_TOKEN)) return { ns: "" };
   const token = header?.match(/^Bearer (.+)$/)?.[1]?.trim();
-  if (token && env.CLERK_SECRET_KEY && isClerkKey(token)) {
-    const subject = await verifyApiKey(env, token);
-    if (subject) return { ns: subject, subject };
+  if (token && isApiKey(token)) {
+    const holder = await lookupKey(env, token);
+    if (holder) return { ns: holder.owner, owner: holder.owner, limit: holder.limit };
   } else if (!header && anonymous) {
     return { ns: "" };
   }
@@ -165,7 +167,7 @@ async function handleKey(
         ifNoneMatch: req.headers.get("If-None-Match")?.trim() === "*",
         contentType: req.headers.get("Content-Type"),
         profile,
-        storageLimit: caller.subject ? await storageLimit(env, caller.subject) : null,
+        storageLimit: caller.owner ? caller.limit : null,
       };
 
       let result;
@@ -208,11 +210,12 @@ async function handleKey(
 /** GET /kv?prefix=&cursor=&limit= — live keys, sorted, one storage list call per page. */
 /**
  * Where a rekey sweep is: in a top-level folder of the bucket that holds
- * versions ("ver/" for the shared namespace, "<subject>/" for a Clerk one),
+ * versions ("ver/" for the shared namespace, "<owner>/" for an API-key owner's),
  * and at a cursor inside it.
  */
 type SweepPos = { p: string; c?: string };
-const SWEEP_ROOT = /^(ver|(user|org)_[A-Za-z0-9]+)\/$/;
+// Any top-level folder but "kv/", which holds the shared namespace's listing markers.
+const SWEEP_ROOT = /^(?!kv\/)[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/$/;
 const encodePos = (pos: SweepPos) => btoa(JSON.stringify(pos)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const decodePos = (c: string): SweepPos | null => {
   try {
@@ -259,12 +262,92 @@ async function sweepPage(store: BlobStore, cursor: string | undefined, limit: nu
 
 class BadCursor extends Error {}
 
-/** GET /usage: a Clerk user's or organization's storage used and limit, in bytes. */
+/** GET /usage: an API key owner's storage used and limit, in bytes. */
 async function handleUsage(req: Request, env: KiwiEnv, caller: Caller): Promise<Response> {
   if (req.method !== "GET") return text(405, "method not allowed", { Allow: "GET" });
-  if (!caller.subject) return text(404, "usage is tracked for Clerk API keys only");
-  const [{ used }, limit] = await Promise.all([env.USAGE.getByName(caller.subject).usage(), storageLimit(env, caller.subject)]);
-  return json({ subject: caller.subject, used, limit });
+  if (!caller.owner) return text(404, "usage is tracked for API keys only");
+  const { used } = await env.USAGE.getByName(caller.owner).usage();
+  return json({ owner: caller.owner, used, limit: caller.limit });
+}
+
+/** A limit from a request body: a size ("5GB", 1000), or null for none. */
+function limitFrom(v: unknown): number | null | "bad" {
+  if (v === null) return null;
+  const n = parseSize(v);
+  return n === null ? "bad" : n;
+}
+
+async function readJson(req: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const body = await req.json();
+    return body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The key registry:
+ *   POST   /admin/keys            {owner, name?, limit?}  → the key, with its secret (shown once)
+ *   GET    /admin/keys[?owner=]                           → keys, never secrets
+ *   DELETE /admin/keys/{id}
+ *   GET    /admin/owners                                  → owners, with limit and usage
+ *   PUT    /admin/owners/{owner}  {limit}                 → sets the limit (null = none)
+ */
+async function handleAdminKeys(req: Request, env: KiwiEnv, url: URL, path: string): Promise<Response> {
+  const reg = adminRegistry(env);
+  const [, , kind, rawId, ...extra] = path.split("/");
+  if (extra.length > 0) return text(404, "not found");
+  let id: string | undefined;
+  try {
+    id = rawId === undefined || rawId === "" ? undefined : decodeURIComponent(rawId);
+  } catch {
+    return text(400, "invalid path");
+  }
+
+  if (kind === "keys" && id === undefined) {
+    if (req.method === "GET") return json({ keys: await reg.listKeys(url.searchParams.get("owner") ?? undefined) });
+    if (req.method !== "POST") return text(405, "method not allowed", { Allow: "GET, POST" });
+    const body = await readJson(req);
+    if (!body) return text(400, "body must be a JSON object: {owner, name?, limit?}");
+    const bad = ownerProblem(body.owner);
+    if (bad) return text(400, bad);
+    if (body.name !== undefined && body.name !== null && typeof body.name !== "string") return text(400, "name must be a string");
+    const limit = "limit" in body ? limitFrom(body.limit) : undefined;
+    if (limit === "bad") return text(400, 'limit must be a size such as "5GB" or 1000000, or null for none');
+    const key = await createKey(env, body.owner as string, (body.name as string | undefined) ?? null, limit);
+    return json(key, 201);
+  }
+  if (kind === "keys") {
+    if (req.method !== "DELETE") return text(405, "method not allowed", { Allow: "DELETE" });
+    const owner = await reg.deleteKey(id!);
+    if (!owner) return text(404, "no such key");
+    clearKeyCache(); // this isolate forgets at once; others within 30 s
+    return new Response(null, { status: 204 });
+  }
+  if (kind === "owners" && id === undefined) {
+    if (req.method !== "GET") return text(405, "method not allowed", { Allow: "GET" });
+    const owners = await reg.listOwners();
+    const used = await Promise.all(owners.map((o) => env.USAGE.getByName(o.owner).usage()));
+    return json({ owners: owners.map((o, i) => ({ ...o, used: used[i].used })) });
+  }
+  if (kind === "owners") {
+    const bad = ownerProblem(id);
+    if (bad) return text(400, bad);
+    if (req.method === "GET") {
+      const [o] = await reg.listOwners(id);
+      if (!o) return text(404, "no such owner");
+      return json({ ...o, used: (await env.USAGE.getByName(o.owner).usage()).used });
+    }
+    if (req.method !== "PUT") return text(405, "method not allowed", { Allow: "GET, PUT" });
+    const body = await readJson(req);
+    if (!body || !("limit" in body)) return text(400, 'body must be {"limit": "5GB"} or {"limit": null}');
+    const limit = limitFrom(body.limit);
+    if (limit === "bad") return text(400, 'limit must be a size such as "5GB" or 1000000, or null for none');
+    clearKeyCache();
+    return json(await reg.setLimit(id!, limit));
+  }
+  return text(404, "not found");
 }
 
 /**
@@ -348,14 +431,16 @@ export default {
         }
       }
 
-      if (path === "/admin/rekey") {
-        // Its own token: data clients can't start a re-encryption, and
-        // ALLOW_ANONYMOUS never opens it.
+      if (path === "/admin" || path.startsWith("/admin/")) {
+        // Its own token: data clients can't make keys or start a
+        // re-encryption, and ALLOW_ANONYMOUS never opens it.
         if (!env.ADMIN_TOKEN) return text(503, "admin endpoints are off: set the ADMIN_TOKEN secret");
         if (!bearerIs(req, env.ADMIN_TOKEN)) {
           return text(401, "unauthorized", { "WWW-Authenticate": 'Bearer realm="kiwi"' });
         }
-        return await handleRekey(req, env, url);
+        if (path === "/admin/rekey") return await handleRekey(req, env, url);
+        if (/^\/admin\/(keys|owners)(\/|$)/.test(path)) return await handleAdminKeys(req, env, url, path);
+        return text(404, "not found");
       }
 
       if (path === "/kv" || path === "/kv/" || path.startsWith("/kv/") || path === "/usage") {
@@ -374,14 +459,6 @@ export default {
 
       return text(404, "not found");
     } catch (err) {
-      if (err instanceof ClerkUnavailable) {
-        console.error("kiwi:", err.message);
-        return text(503, "authentication service unavailable, try again", { "Retry-After": "5" });
-      }
-      if (err instanceof BadLimit) {
-        console.error("kiwi:", err.message);
-        return text(500, "this account's storage limit is misconfigured");
-      }
       console.error("kiwi: request failed:", err);
       return text(500, "internal error");
     }

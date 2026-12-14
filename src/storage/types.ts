@@ -1,7 +1,7 @@
 /**
  * A full key names one Durable Object and one set of objects in the bucket:
  *   "<key>"       the shared namespace (AUTH_TOKEN, anonymous)
- *   "<ns>/<key>"  a Clerk user's or organization's own (ns = user_… or org_…)
+ *   "<ns>/<key>"  an API key owner's own (ns = the owner)
  * Keys never contain '/', so the first '/' splits them unambiguously.
  */
 export function splitKey(full: string): { ns: string; key: string } {

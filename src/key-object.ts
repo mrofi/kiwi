@@ -74,7 +74,7 @@ export interface PutOptions {
    * STORAGE_ROUTES). Ignored once the key has a home.
    */
   profile?: string;
-  /** For a Clerk namespace's key: the subject's storage limit in bytes; null or absent = none. */
+  /** For an owner's key: the owner's storage limit in bytes; null or absent = none. */
   storageLimit?: number | null;
 }
 
@@ -332,7 +332,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     return result;
   }
 
-  /** The usage counter of the key's Clerk namespace, or null in the shared namespace. */
+  /** The usage counter of the key's owner, or null in the shared namespace. */
   private usageFor(key: string) {
     const { ns } = splitKey(key);
     return ns && this.env.USAGE ? this.env.USAGE.getByName(ns) : null;
