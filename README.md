@@ -630,6 +630,52 @@ limit of 100,000 a day. Sources:
 [KV pricing](https://developers.cloudflare.com/kv/platform/pricing/).
 Prices change, so check the current pages before relying on these numbers.
 
+## Logs
+
+Kiwi writes to the Worker's console only when something goes wrong, and
+never logs values, keys' contents or tokens. `observability` is on in
+`wrangler.jsonc`, so Cloudflare's
+[Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
+keeps these lines, plus one invocation log per request.
+
+| Line | Means |
+|---|---|
+| `kiwi: request failed: …` | A request answered `500`. The error is logged here, not sent to the client |
+| `kiwi: readyz check failed: …` | `/readyz` answered `503`: a storage backend is unreachable or refuses the credentials, or an encryption key is malformed |
+| `kiwi: refusing /kv requests: …` | None of `AUTH_TOKEN`, `ADMIN_TOKEN` or `ALLOW_ANONYMOUS` is set |
+| `kiwi: housekeeping failed (retried on the next write): …` | After a write: updating the listing marker or pruning old versions failed. The write itself succeeded |
+| `kiwi: updating storage usage failed: …` | An API key owner's usage counter missed an update after a write, so it may be off until corrected |
+| `kiwi: rekey … failed for a key: …` | `/admin/rekey` couldn't re-key one key; it is also listed in the response's `errors` |
+| `kiwi: ignoring unknown LOCATION_HINT …` | A configuration typo (warning) |
+
+**Invocation logs.** Cloudflare records each request's method, URL
+(with query), status, request headers and some request details. It
+redacts headers whose names contain `auth`, `key` or `token`, so bearer
+tokens aren't stored, but **client IP addresses are** (`cf-connecting-ip`).
+Bodies are never logged. Logs are kept for up to 7 days; see Cloudflare's
+[observability pricing](https://developers.cloudflare.com/observability/pricing/)
+for costs.
+
+**Viewing them:** the Cloudflare dashboard (Workers & Pages → kiwi →
+Observability), or live:
+
+```bash
+npx wrangler tail                      # every request, as it happens
+npx wrangler tail --status error       # failures only
+```
+
+**Turning them down.** To keep fewer invocation logs (or fewer IP
+addresses), sample them in `wrangler.jsonc`:
+`"observability": { "enabled": true, "head_sampling_rate": 0.1 }` keeps
+10% of requests. Set `"enabled": false` to keep none; `wrangler tail`
+still works.
+
+Kiwi has no per-key access log of its own. To build one, wrap the
+Worker's `fetch`: `lookupKey` (`src/apikeys.ts`) tells you the key's id and
+owner, and `BlobStore.putBlob` / `listPaths` let you keep log files in
+the same bucket under a prefix starting with `_`, which owner names can't
+use.
+
 ## Deploy
 
 ```bash
