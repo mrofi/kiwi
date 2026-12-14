@@ -136,6 +136,14 @@ export class ApiKeys extends DurableObject<KiwiEnv> {
     return this.listOwners(owner)[0];
   }
 
+  /** Removes an owner with no keys: "deleted", "missing", or "has-keys". */
+  deleteOwner(owner: string): "deleted" | "missing" | "has-keys" {
+    const keys = this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM keys WHERE owner = ?", owner).one().n;
+    if (keys > 0) return "has-keys";
+    const gone = this.ctx.storage.sql.exec("DELETE FROM owners WHERE owner = ? RETURNING owner", owner).toArray().length;
+    return gone ? "deleted" : "missing";
+  }
+
   listOwners(owner?: string): OwnerInfo[] {
     const sql = `SELECT o.owner, o.storage_limit, o.created_at, COUNT(k.id) AS keys
       FROM owners o LEFT JOIN keys k ON k.owner = o.owner ${owner ? "WHERE o.owner = ?" : ""}

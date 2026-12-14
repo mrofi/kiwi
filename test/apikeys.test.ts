@@ -72,6 +72,25 @@ describe("admin key registry", () => {
     expect((await call("/admin/keys", { method: "POST", headers: as("admin"), body: "not json" })).status).toBe(400);
   });
 
+  it("deletes an owner only once it has no keys and no data", async () => {
+    const alice = await owner("1MB");
+    const key = fresh();
+    await put(alice.token, key, "kept");
+    expect((await admin(`/owners/${alice.owner}`, "DELETE")).status).toBe(409); // has a key
+    await call(`/kv/${key}`, { method: "DELETE", headers: as(alice.token) });
+    await admin(`/keys/${alice.id}`, "DELETE");
+    expect(await (await admin(`/owners/${alice.owner}`, "DELETE")).text()).toMatch(/4 bytes stored/); // still in retention
+
+    const full = `${alice.owner}/${key}`;
+    await runInDurableObject(keyStub(full), (_i, s) => {
+      s.storage.sql.exec("UPDATE versions SET updated_at = updated_at - ?", 31 * 864e5);
+    });
+    await runDurableObjectAlarm(keyStub(full));
+    expect((await admin(`/owners/${alice.owner}`, "DELETE")).status).toBe(204);
+    expect((await admin(`/owners/${alice.owner}`)).status).toBe(404);
+    expect((await admin(`/owners/${alice.owner}`, "DELETE")).status).toBe(404);
+  });
+
   it("refuses unknown keys", async () => {
     for (const t of ["kiwi_unknown", "not-a-key"]) expect((await call("/kv/x", { headers: as(t) })).status).toBe(401);
   });

@@ -206,6 +206,7 @@ curl -H "$A" https://…/admin/keys                 # all keys (never secrets); 
 curl -X DELETE -H "$A" https://…/admin/keys/key_9c1e…
 curl -H "$A" https://…/admin/owners               # owners with limit, keys and bytes used
 curl -X PUT -H "$A" https://…/admin/owners/alice -d '{"limit":"10GB"}'   # or {"limit": null} for none
+curl -X DELETE -H "$A" https://…/admin/owners/alice   # only once it has no keys and no stored data
 ```
 
 The owner then uses the key like `AUTH_TOKEN`:
@@ -216,6 +217,10 @@ The owner then uses the key like `AUTH_TOKEN`:
   Durable Object. Owners can't see or reach each other's keys, including
   through listing, and can't reach the shared namespace of `AUTH_TOKEN`.
   An owner can have several keys, which share its data and its limit.
+- **Deleting an owner** is refused (`409`) while it still has keys, or
+  bytes stored. Deleted keys count until they are purged after their
+  retention period, so an owner's name is never reused over someone
+  else's data.
 - **Owner names** are 1–64 letters, digits, `_` or `-`. `ver` and `kv` are
   taken by the shared namespace's folders.
 - **Only hashes are stored.** Kiwi keeps a SHA-256 hash of each key in one

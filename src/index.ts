@@ -292,7 +292,9 @@ async function readJson(req: Request): Promise<Record<string, unknown> | null> {
  *   GET    /admin/keys[?owner=]                           → keys, never secrets
  *   DELETE /admin/keys/{id}
  *   GET    /admin/owners                                  → owners, with limit and usage
- *   PUT    /admin/owners/{owner}  {limit}                 → sets the limit (null = none)
+ *   GET    /admin/owners/{owner}
+ *   PUT    /admin/owners/{owner}  {limit}                 → sets the limit (null = none), creating the owner
+ *   DELETE /admin/owners/{owner}                          → only once it has no keys and no stored data
  */
 async function handleAdminKeys(req: Request, env: KiwiEnv, url: URL, path: string): Promise<Response> {
   const reg = adminRegistry(env);
@@ -339,7 +341,19 @@ async function handleAdminKeys(req: Request, env: KiwiEnv, url: URL, path: strin
       if (!o) return text(404, "no such owner");
       return json({ ...o, used: (await env.USAGE.getByName(o.owner).usage()).used });
     }
-    if (req.method !== "PUT") return text(405, "method not allowed", { Allow: "GET, PUT" });
+    if (req.method === "DELETE") {
+      // Data first: an owner's bytes must not be orphaned under a name that
+      // could later be given to someone else.
+      const { used, reserved } = await env.USAGE.getByName(id!).usage();
+      if (used > 0 || reserved > 0) {
+        return text(409, `owner still has ${used} bytes stored (deleted keys count until purged after their retention period)`);
+      }
+      const result = await reg.deleteOwner(id!);
+      if (result === "missing") return text(404, "no such owner");
+      if (result === "has-keys") return text(409, "owner still has keys: delete them first");
+      return new Response(null, { status: 204 });
+    }
+    if (req.method !== "PUT") return text(405, "method not allowed", { Allow: "GET, PUT, DELETE" });
     const body = await readJson(req);
     if (!body || !("limit" in body)) return text(400, 'body must be {"limit": "5GB"} or {"limit": null}');
     const limit = limitFrom(body.limit);
