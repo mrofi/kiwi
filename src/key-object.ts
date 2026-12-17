@@ -89,9 +89,10 @@ export interface PutOptions {
   keepVersions?: number | "default";
   /**
    * When the value written expires (epoch ms). Absent = never: every write
-   * sets the key's expiry afresh, so a write without one clears it.
+   * sets the key's expiry afresh, so a write without one clears it. "keep"
+   * leaves the key's expiry as it is.
    */
-  expiresAt?: number;
+  expiresAt?: number | "keep";
 }
 
 /**
@@ -264,8 +265,11 @@ export class KeyObject extends DurableObject<KiwiEnv> {
    * Clearing deletes the alarm: while an expiry is set, the key is live, so
    * the alarm can only be the expiry's own.
    */
-  private async setExpiry(key: string, expiresAt: number | undefined): Promise<void> {
+  private async setExpiry(key: string, expiresAt: number | "keep" | undefined): Promise<void> {
+    if (expiresAt === "keep") return;
     if (expiresAt !== undefined) {
+      if (this.expiresAt() === expiresAt) return; // same deadline: nothing to write
+
       this.ctx.storage.kv.put(EXPIRES, expiresAt);
       this.rememberKey(key);
       await this.ctx.storage.setAlarm(expiresAt);
@@ -755,7 +759,9 @@ export class KeyObject extends DurableObject<KiwiEnv> {
             await this.ctx.storage.setAlarm(expires);
             return;
           }
-          await this.markDeleted(key, expires);
+          // Gone for good, history included, as in Redis: no delete marker and
+          // no 30 days of storage for a value that was meant to be short-lived.
+          await this.purge(key);
           return;
         }
         this.ctx.storage.kv.delete(EXPIRES); // nothing left to expire
@@ -771,21 +777,25 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       }
       const key = this.ctx.storage.kv.get<string>(KEY_NAME);
       if (key === undefined) return;
-
-      await this.deleteVersionBlobs(
-        key,
-        this.sql
-          .exec<{ version_id: string; storage_profile: string; blob_gen: number; size: number }>(
-            "SELECT version_id, storage_profile, blob_gen, size FROM versions WHERE deleted = 0",
-          )
-          .toArray(),
-      );
-      await this.markers.deleteMarker(key); // in case the delete's own removal failed
-
-      await this.ctx.storage.deleteAll();
-      this.hasTable = false;
-      this.hot = null;
+      await this.purge(key);
     });
+  }
+
+  /** Removes the key for good: every version's blobs, its listing marker and all its storage. */
+  private async purge(key: string): Promise<void> {
+    await this.deleteVersionBlobs(
+      key,
+      this.sql
+        .exec<{ version_id: string; storage_profile: string; blob_gen: number; size: number }>(
+          "SELECT version_id, storage_profile, blob_gen, size FROM versions WHERE deleted = 0",
+        )
+        .toArray(),
+    );
+    await this.markers.deleteMarker(key); // an expiry still has one; after a DELETE, in case its removal failed
+
+    await this.ctx.storage.deleteAll();
+    this.hasTable = false;
+    this.hot = null;
   }
 
   private async housekeep(...steps: Array<() => Promise<unknown>>): Promise<void> {

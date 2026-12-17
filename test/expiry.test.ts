@@ -1,6 +1,7 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { clearKeyCache } from "../src/apikeys";
 import type { KiwiEnv } from "../src/config";
 import type { KeyObject } from "../src/key-object";
 import { settle } from "./helpers";
@@ -100,19 +101,29 @@ describe("expiring keys", () => {
     expect(await (await call(`/kv/${key}`)).text()).toBe("again");
   });
 
-  it("ends an expired value with a delete marker when its alarm runs", async () => {
+  it("removes an expired key for good when its alarm runs", async () => {
     const key = fresh();
     const first = (await put(key, "gone soon", { "Kiwi-Expires-In": "60" })).headers.get("X-Version-Id")!;
+    await put(key, "gone too", { "Kiwi-Expires-In": "60" });
     expect(await listed(key)).toEqual([key]);
     await expireNow(key);
     expect(await runDurableObjectAlarm(keyStub(key))).toBe(true);
 
-    const versions = (await (await call(`/kv/${key}/versions`)).json()) as Array<{ VersionID: string; IsDeleteMarker: boolean }>;
-    expect(versions.map((v) => v.IsDeleteMarker)).toEqual([true, false]);
-    expect(versions[1].VersionID).toBe(first);
+    expect(await (await call(`/kv/${key}/versions`)).json()).toEqual([]);
+    expect((await call(`/kv/${key}?version=${first}`)).status).toBe(404);
     expect(await listed(key)).toEqual([]);
-    // From here on it is a deleted key: purged after the retention period.
-    expect(await alarmAt(key)).toBeGreaterThan(Date.now() + 29 * 864e5);
+    expect(await alarmAt(key)).toBeNull(); // no second alarm 30 days later
+    // The key can be used again from scratch.
+    expect((await put(key, "new", { "If-None-Match": "*" })).status).toBe(200);
+  });
+
+  it("writing the same deadline again changes nothing", async () => {
+    const key = fresh();
+    const at = Math.floor(Date.now() / 1000) + 900;
+    await put(key, "a", { "Kiwi-Expires-At": String(at) });
+    await put(key, "b", { "Kiwi-Expires-At": String(at) });
+    expect(await alarmAt(key)).toBe(at * 1000);
+    expect((await call(`/kv/${key}`)).headers.get("Kiwi-Expires-At")).toBe(String(at));
   });
 
   it("an early alarm waits for the expiry", async () => {
@@ -156,5 +167,30 @@ describe("expiring keys", () => {
     const first = (await put(key, "a")).headers.get("X-Version-Id")!;
     await put(key, "b", { "Kiwi-Expires-In": "60" });
     expect((await call(`/kv/${key}?version=${first}`)).headers.get("Kiwi-Expires-At")).toBeNull();
+  });
+
+  it("gives an owner's storage back when the key expires", async () => {
+    clearKeyCache();
+    kenv.ADMIN_TOKEN = "admin";
+    try {
+      const auth = { Authorization: "Bearer admin" };
+      const owner = fresh("owner");
+      const made = await call("/admin/keys", { method: "POST", headers: auth, body: JSON.stringify({ owner }) });
+      const token = ((await made.json()) as { secret: string }).secret;
+      const as = { Authorization: `Bearer ${token}` };
+      const used = async () => ((await (await call("/usage", { headers: as })).json()) as { used: number }).used;
+
+      const key = fresh();
+      await put(key, "x".repeat(100), { ...as, "Kiwi-Expires-In": "60" });
+      expect(await used()).toBe(100);
+      const full = `${owner}/${key}`;
+      await runInDurableObject(keyStub(full), (_i, s) => {
+        s.storage.kv.put("expires", Date.now() - 1000);
+      });
+      expect(await runDurableObjectAlarm(keyStub(full))).toBe(true);
+      expect(await used()).toBe(0);
+    } finally {
+      kenv.ADMIN_TOKEN = "";
+    }
   });
 });

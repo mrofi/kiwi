@@ -272,16 +272,16 @@ The owner then uses the key like `AUTH_TOKEN`:
   read by `?version=` never carry it.
 - **Once it's past.** The key reads as missing (`404`) at once, so
   `If-None-Match: *` can create it again and `If-Match` with the old
-  version fails with `412`. An alarm then ends the value with a delete
-  marker dated at the expiry time, and drops the key from listings,
-  normally within seconds. From there it's a deleted key like any other:
-  the expired version stays readable by id until
-  `DELETED_KEY_RETENTION_DAYS` purges it.
+  version fails with `412`. An alarm then removes the key for good, history
+  included, normally within seconds: its blobs, its listing entry and its
+  storage, and an owner gets the space back. Unlike a `DELETE`, nothing is
+  kept for `DELETED_KEY_RETENTION_DAYS`, so short-lived values don't pile up.
 - **Locks.** `PUT` with `If-None-Match: *` and `Kiwi-Expires-In: 30` takes a
   lock that frees itself if its holder dies.
-- **Cost.** Each expiring write stores one more small row and sets an
-  alarm, and each expiry runs the alarm once (one Durable Object request)
-  and writes the delete marker, as a `DELETE` does.
+- **Cost.** An expiring write stores one more small row and sets an alarm;
+  writing the same `Kiwi-Expires-At` again stores nothing more. Each expiry
+  runs the alarm once (one Durable Object request) to remove the key. A key
+  without an expiry costs nothing extra.
 
 ### Versions per key
 
