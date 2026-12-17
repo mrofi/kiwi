@@ -55,6 +55,9 @@ Every request for a key is routed to that key's Durable Object, so:
 - **Cleanup of deleted keys** (`DELETED_KEY_RETENTION_DAYS`). A deleted
   key's history stays readable for 30 days by default. After that, an alarm
   purges its blobs and its Durable Object storage.
+- **Counters.** `POST /kv/{key}/incr` adds to a whole number and answers
+  with the new value, without losing a count under concurrent calls. See
+  [Counters](#counters).
 - **Compare-and-swap.** `If-Match: <versionId>` updates the key only if
   that version is still current. `If-None-Match: *` creates the key only
   if it does not exist. Either one fails with `412` when its condition
@@ -100,6 +103,7 @@ Every request for a key is routed to that key's Durable Object, so:
 | `GET` | `/kv/{key}` | Get the latest value |
 | `GET` | `/kv/{key}?version={id}` | Get a specific historical version |
 | `HEAD` | `/kv/{key}` | Get the latest version's headers only |
+| `POST` | `/kv/{key}/incr` | Add the whole number in the body (default `1`, may be negative) and answer with the new value. Accepts `If-Match` and `Kiwi-Max-Versions` ([counters](#counters)) |
 | `GET` | `/kv/{key}/versions` | Version history, newest first. `Kiwi-Max-Versions` says how many the key keeps |
 | `DELETE` | `/kv/{key}` | Delete. Leaves a delete marker; history stays |
 | `GET` | `/kv?prefix=&cursor=&limit=` | List live keys: `{ keys: [{Key, Size, LastModified, VersionID}], cursor }` |
@@ -252,6 +256,28 @@ The owner then uses the key like `AUTH_TOKEN`:
   parallel uploads can't overshoot together.
 - **Cost.** An owner's write also writes one row to their usage counter,
   so it counts as 2 SQLite rows instead of 1.
+
+### Counters
+
+```bash
+curl -H "$AUTH" -X POST https://kiwi.example.workers.dev/kv/page.views/incr          # → 1
+curl -H "$AUTH" -X POST https://kiwi.example.workers.dev/kv/page.views/incr -d '-5'  # → -4
+```
+
+- **What it does.** Reads the key's value as a whole number, adds the
+  amount in the body (`1` if the body is empty), writes the sum as a new
+  version and answers `200` with it as `text/plain`, plus the usual version
+  headers. A missing or deleted key counts as `0`.
+- **Nothing is lost.** Each key's writes run one at a time, so 100
+  concurrent calls of `+1` always add 100.
+- **Plain values.** The value is stored as text, so `GET` reads it as
+  `42`, and a `PUT` of `41` can be counted on from.
+- **Refusals.** A body that isn't a whole number gets `400`. A value that
+  isn't a whole number, or a sum beyond ±9007199254740991, gets `409` and is
+  left as it was. `If-Match` fails with `412` as on a `PUT`.
+- **Cost.** Each call is a write: a new version (pruned like any other),
+  one Durable Object request, and the few bytes it stores counted toward
+  the owner's storage limit.
 
 ### Versions per key
 

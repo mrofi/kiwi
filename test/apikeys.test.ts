@@ -145,6 +145,18 @@ describe("storage limits", () => {
     expect(await usage(alice.token)).toMatchObject({ used: 600, limit: 1000 });
   });
 
+  it("count counter steps too", async () => {
+    const alice = await owner(100);
+    const counter = fresh();
+    expect((await put(alice.token, fresh(), "x".repeat(98))).status).toBe(200);
+    const step = () => call(`/kv/${counter}/incr`, { method: "POST", headers: as(alice.token) });
+    expect(await (await step()).text()).toBe("1");
+    expect(await (await step()).text()).toBe("2");
+    expect((await step()).status).toBe(507);
+    expect(await usage(alice.token)).toMatchObject({ used: 100, limit: 100 });
+    expect((await call(`/kv/${counter}`)).status).toBe(404); // in Alice's namespace, not the shared one
+  });
+
   it("can be changed or removed, and the owner list shows usage", async () => {
     const alice = await owner(100);
     expect((await put(alice.token, fresh(), "z".repeat(101))).status).toBe(507);

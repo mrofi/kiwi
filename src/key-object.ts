@@ -115,6 +115,16 @@ export type PutResult =
   /** The namespace's storage limit would be exceeded. */
   | { ok: false; reason: "quota"; used: number; limit: number };
 
+/** What incr() gives back: the new number and its version, or why it wrote nothing. */
+export type IncrResult =
+  | { ok: true; entry: EntryMeta; value: number }
+  /** The current value is not a whole number, or the sum would leave the safe integer range. */
+  | { ok: false; reason: "not-a-number" | "overflow" }
+  | Exclude<PutResult, { ok: true }>;
+
+/** The longest value incr() will read as a number: "-9007199254740991" with room for whitespace. */
+const MAX_COUNTER_BYTES = 32;
+
 type Row = {
   seq: number;
   version_id: string;
@@ -341,6 +351,35 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       const refused = this.precondition(opts);
       if (refused) return refused;
       return this.withQuota(key, value.byteLength, opts, () => this.writeBuffered(key, value, opts));
+    });
+  }
+
+  /**
+   * Adds `delta` to the key's value, read as a whole number (a missing key
+   * counts as 0), and writes the sum as a new version. Runs in the write
+   * queue, so concurrent increments never lose a count.
+   */
+  async incr(key: string, delta: number, opts: PutOptions = {}): Promise<IncrResult> {
+    return this.serialize(async () => {
+      const refused = this.precondition(opts);
+      if (refused) return refused as IncrResult;
+      let current = 0;
+      const row = this.live();
+      if (row) {
+        if (row.size > MAX_COUNTER_BYTES) return { ok: false, reason: "not-a-number" };
+        const entry = await this.get(key);
+        const text = entry?.value ? new TextDecoder().decode(entry.value).trim() : "";
+        if (!/^-?\d{1,16}$/.test(text)) return { ok: false, reason: "not-a-number" };
+        current = Number(text);
+        if (!Number.isSafeInteger(current)) return { ok: false, reason: "not-a-number" };
+      }
+      const next = current + delta;
+      if (!Number.isSafeInteger(next)) return { ok: false, reason: "overflow" };
+      const value = new TextEncoder().encode(String(next)).buffer as ArrayBuffer;
+      const result = await this.withQuota(key, value.byteLength, opts, () =>
+        this.writeBuffered(key, value, { ...opts, contentType: "text/plain; charset=utf-8" }),
+      );
+      return result.ok ? { ...result, value: next } : result;
     });
   }
 
