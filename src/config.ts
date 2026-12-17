@@ -16,6 +16,11 @@ export type KiwiEnv = Omit<Env, "BUCKET"> & {
   AUTH_TOKEN?: string;
   /** Optional var: bytes above which values stream (default 256 KiB, max 31 MiB). */
   STREAM_THRESHOLD?: string;
+  /**
+   * Optional var: bytes each stored version counts toward its owner's storage
+   * on top of its value (default 0). See Settings.versionOverhead.
+   */
+  VERSION_OVERHEAD_BYTES?: string;
   /** "true" serves /kv without a token when AUTH_TOKEN is unset. Off by default. */
   ALLOW_ANONYMOUS?: string;
   /** Base64 32-byte key; set enables AES-256-GCM at-rest encryption. */
@@ -65,6 +70,13 @@ export interface Settings {
   cacheMaxValueSize: number;
   /** How long a deleted key keeps its history before it is purged; null = forever. */
   deletedRetentionMs: number | null;
+  /**
+   * Bytes each stored version counts toward its owner's storage on top of
+   * its value. A version costs a row, a blob and a listing marker whatever
+   * its size, so without this an owner with a limit could keep any number of
+   * empty values. Delete markers never count.
+   */
+  versionOverhead: number;
 }
 
 export const LOCATION_HINTS: readonly DurableObjectLocationHint[] = [
@@ -98,6 +110,9 @@ function retention(raw: unknown): number | null {
   return Number.isFinite(days) && days >= 0 ? days * DAY_MS : 30 * DAY_MS;
 }
 
+/** The most VERSION_OVERHEAD_BYTES may be: 1 MiB. */
+export const MAX_VERSION_OVERHEAD = 1024 * 1024;
+
 /** Workers RPC caps one argument or return value at 32 MiB; keep headroom for framing. */
 export const RPC_MAX_BUFFERED = 31 * 1024 * 1024;
 
@@ -110,5 +125,6 @@ export function settings(env: KiwiEnv): Settings {
     // Only buffered values are cached, so the cache limit can't exceed the threshold.
     cacheMaxValueSize: Math.min(int(env.CACHE_MAX_VALUE_SIZE, 256 * 1024), streamThreshold),
     deletedRetentionMs: retention(env.DELETED_KEY_RETENTION_DAYS),
+    versionOverhead: Math.min(int(env.VERSION_OVERHEAD_BYTES, 0), MAX_VERSION_OVERHEAD),
   };
 }
