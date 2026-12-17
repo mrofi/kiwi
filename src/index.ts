@@ -25,6 +25,7 @@ function entryHeaders(e: EntryMeta): Headers {
     ETag: `"${e.versionId}"`,
   });
   if (e.contentType) h.set("Content-Type", e.contentType);
+  if (e.expiresAt !== undefined) h.set(EXPIRES_AT_HEADER, String(Math.ceil(e.expiresAt / 1000)));
   return h;
 }
 
@@ -102,6 +103,34 @@ const versionCeiling = (env: KiwiEnv, caller: Caller) =>
   Math.min(caller.maxVersions ?? settings(env).maxVersions, MAX_VERSIONS_CAP);
 
 const MAX_VERSIONS_HEADER = "Kiwi-Max-Versions";
+const EXPIRES_IN_HEADER = "Kiwi-Expires-In";
+const EXPIRES_AT_HEADER = "Kiwi-Expires-At";
+/** The longest a value can be set to live: 10 years, in seconds. */
+const MAX_TTL_SECONDS = 10 * 365 * 86400;
+
+/**
+ * A PUT's expiry, from Kiwi-Expires-In (seconds from now) or Kiwi-Expires-At
+ * (a Unix time in seconds), as epoch ms. Neither = the value never expires.
+ */
+function expiresAtFrom(req: Request, now = Date.now()): number | undefined | Response {
+  const ttl = req.headers.get(EXPIRES_IN_HEADER)?.trim();
+  const at = req.headers.get(EXPIRES_AT_HEADER)?.trim();
+  if (ttl !== undefined && at !== undefined) return text(400, `send ${EXPIRES_IN_HEADER} or ${EXPIRES_AT_HEADER}, not both`);
+  if (ttl !== undefined) {
+    const s = /^\d{1,10}$/.test(ttl) ? Number(ttl) : NaN;
+    if (!(s >= 1 && s <= MAX_TTL_SECONDS)) {
+      return text(400, `${EXPIRES_IN_HEADER} must be a whole number of seconds from 1 to ${MAX_TTL_SECONDS}`);
+    }
+    return now + s * 1000;
+  }
+  if (at !== undefined) {
+    const ms = /^\d{1,11}$/.test(at) ? Number(at) * 1000 : NaN;
+    if (!(ms > now)) return text(400, `${EXPIRES_AT_HEADER} must be a Unix time in seconds, in the future`);
+    if (ms - now > MAX_TTL_SECONDS * 1000) return text(400, `${EXPIRES_AT_HEADER} can be at most 10 years ahead`);
+    return ms;
+  }
+  return undefined;
+}
 
 /**
  * A PUT's Kiwi-Max-Versions header: a whole number from 1 to the caller's
@@ -190,6 +219,8 @@ async function handleKey(
 
       const keepVersions = keepVersionsFrom(req, versionCeiling(env, caller));
       if (keepVersions instanceof Response) return keepVersions;
+      const expiresAt = expiresAtFrom(req);
+      if (expiresAt instanceof Response) return expiresAt;
       const ifMatch = req.headers.get("If-Match");
       const opts = {
         ifMatch: ifMatch ? unquote(ifMatch) : undefined,
@@ -199,6 +230,7 @@ async function handleKey(
         storageLimit: caller.owner ? caller.limit : null,
         maxVersions: caller.maxVersions ?? null,
         keepVersions,
+        expiresAt,
       };
 
       let result;

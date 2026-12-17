@@ -15,6 +15,8 @@ export interface EntryMeta {
   updatedAt: number; // epoch ms
   /** Storage profile (region) holding this version's bytes. */
   profile: string;
+  /** When the key's latest value expires (epoch ms); set only on the latest version of an expiring key. */
+  expiresAt?: number;
 }
 
 /** Exactly one of value (buffered, small) or stream (large) is set. */
@@ -85,6 +87,11 @@ export interface PutOptions {
    * that succeeds changes it.
    */
   keepVersions?: number | "default";
+  /**
+   * When the value written expires (epoch ms). Absent = never: every write
+   * sets the key's expiry afresh, so a write without one clears it.
+   */
+  expiresAt?: number;
 }
 
 /**
@@ -139,6 +146,14 @@ const allGenerations = (key: string, versionId: string, gen: number) =>
 
 /** Storage key of the key's own version setting (VersionLimit.setting). */
 const KEEP = "keep";
+/** Storage key of the latest value's expiry (epoch ms), when it has one. */
+const EXPIRES = "expires";
+/**
+ * Storage key of the key's own name. An alarm needs it to find the key's
+ * blobs and listing marker; ctx.id.name is not reliably set when an alarm
+ * wakes the object.
+ */
+const KEY_NAME = "key";
 
 const toMeta = (r: Row): EntryMeta => ({
   versionId: r.version_id,
@@ -219,9 +234,45 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     return this.sql.exec<Row>("SELECT * FROM versions ORDER BY seq DESC LIMIT 1").toArray()[0] ?? null;
   }
 
+  /** The latest value, unless it is a delete marker or has expired. */
   private live(): Row | null {
     const r = this.latest();
-    return r && !r.deleted ? r : null;
+    if (!r || r.deleted) return null;
+    const expires = this.expiresAt();
+    return expires !== null && Date.now() >= expires ? null : r;
+  }
+
+  /** When the latest value expires (epoch ms), or null when it doesn't. */
+  private expiresAt(): number | null {
+    return this.ctx.storage.kv.get<number>(EXPIRES) ?? null;
+  }
+
+  /** A version's metadata, with the key's expiry when it is the latest version. */
+  private meta(r: Row): EntryMeta {
+    const m = toMeta(r);
+    const expires = this.expiresAt();
+    if (expires !== null && this.latest()?.seq === r.seq) m.expiresAt = expires;
+    return m;
+  }
+
+  private rememberKey(key: string): void {
+    if (this.ctx.storage.kv.get<string>(KEY_NAME) !== key) this.ctx.storage.kv.put(KEY_NAME, key);
+  }
+
+  /**
+   * Sets or clears the latest value's expiry, with the alarm that ends it.
+   * Clearing deletes the alarm: while an expiry is set, the key is live, so
+   * the alarm can only be the expiry's own.
+   */
+  private async setExpiry(key: string, expiresAt: number | undefined): Promise<void> {
+    if (expiresAt !== undefined) {
+      this.ctx.storage.kv.put(EXPIRES, expiresAt);
+      this.rememberKey(key);
+      await this.ctx.storage.setAlarm(expiresAt);
+    } else if (this.expiresAt() !== null) {
+      this.ctx.storage.kv.delete(EXPIRES);
+      await this.ctx.storage.deleteAlarm();
+    }
   }
 
   /** Listing markers live in the default profile, so one list call covers every region. */
@@ -324,6 +375,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       .one();
     if (opts.keepVersions === "default") this.ctx.storage.kv.delete(KEEP);
     else if (opts.keepVersions !== undefined) this.ctx.storage.kv.put(KEEP, opts.keepVersions);
+    await this.setExpiry(key, opts.expiresAt);
     const keep = this.limit(opts.maxVersions).applied;
     // The write is committed once the row exists. The marker and pruning are
     // housekeeping: they run after the reply, and their failure never turns
@@ -332,7 +384,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       () => this.markers.putMarker({ key, versionId: row.version_id, size: row.size, updatedAt: row.updated_at }),
       () => this.prune(key, keep),
     );
-    return { ok: true, entry: toMeta(inserted) };
+    return { ok: true, entry: this.meta(inserted) };
   }
 
   /** Buffered write, for values up to STREAM_THRESHOLD. Encrypted in the Go-compatible format. */
@@ -463,7 +515,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     const row = versionId ? this.byVersion(versionId) : this.live();
     if (!row || row.deleted) return null;
 
-    if (this.hot?.versionId === row.version_id) return { ...toMeta(row), value: this.hot.value };
+    if (this.hot?.versionId === row.version_id) return { ...this.meta(row), value: this.hot.value };
 
     const store = blobStore(this.env, row.storage_profile);
     const path = versionPath(key, row.version_id, row.blob_gen);
@@ -485,7 +537,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         this.hot = { versionId: row.version_id, value: found.value };
       }
     }
-    return { ...toMeta(row), ...found };
+    return { ...this.meta(row), ...found };
   }
 
   private byVersion(versionId: string): Row | null {
@@ -496,7 +548,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
   /** Metadata of the live value (or of a given version), without touching storage. */
   async head(versionId?: string): Promise<EntryMeta | null> {
     const r = versionId ? this.byVersion(versionId) : this.live();
-    return r && !r.deleted ? toMeta(r) : null;
+    return r && !r.deleted ? this.meta(r) : null;
   }
 
   async versions(): Promise<ObjectVersion[]> {
@@ -556,25 +608,33 @@ export class KeyObject extends DurableObject<KiwiEnv> {
   async delete(key: string, opts: { maxVersions?: number | null } = {}): Promise<boolean> {
     return this.serialize(async () => {
       if (!this.live()) return false;
-      const now = Date.now();
-      this.sql.exec(
-        "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted, storage_profile) VALUES (?, '', 0, NULL, ?, 1, ?)",
-        newVersionId(), now, this.home(),
-      );
-      this.hot = null;
-      const retention = settings(this.env).deletedRetentionMs;
-      if (retention !== null) {
-        // The alarm needs the key to find its blobs; ctx.id.name is not
-        // reliably set when an alarm wakes the object, so keep it ourselves.
-        this.ctx.storage.kv.put("key", key);
-        await this.ctx.storage.setAlarm(now + retention);
-      }
-      this.deferred.push(
-        () => this.markers.deleteMarker(key),
-        () => this.prune(key, this.limit(opts.maxVersions).applied),
-      );
+      await this.markDeleted(key, Date.now());
+      this.deferred.push(() => this.prune(key, this.limit(opts.maxVersions).applied));
       return true;
     });
+  }
+
+  /**
+   * Writes a delete marker dated `at`, for a DELETE or an expiry. Unless
+   * DELETED_KEY_RETENTION_DAYS is "never", an alarm then purges the key for
+   * good once the retention period has passed. Runs inside serialize().
+   */
+  private async markDeleted(key: string, at: number): Promise<void> {
+    this.sql.exec(
+      "INSERT INTO versions (version_id, etag, size, content_type, updated_at, deleted, storage_profile) VALUES (?, '', 0, NULL, ?, 1, ?)",
+      newVersionId(at), at, this.home(),
+    );
+    this.hot = null;
+    const hadExpiry = this.expiresAt() !== null;
+    if (hadExpiry) this.ctx.storage.kv.delete(EXPIRES);
+    const retention = settings(this.env).deletedRetentionMs;
+    if (retention !== null) {
+      this.rememberKey(key);
+      await this.ctx.storage.setAlarm(at + retention);
+    } else if (hadExpiry) {
+      await this.ctx.storage.deleteAlarm();
+    }
+    this.deferred.push(() => this.markers.deleteMarker(key));
   }
 
   /**
@@ -678,9 +738,28 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     return true;
   }
 
-  /** Purges a key that has stayed deleted past its retention: blobs, history, everything. */
+  /**
+   * Ends an expired value with a delete marker dated at its expiry, so it
+   * stays restorable for the retention period like any delete. Then, or
+   * otherwise, purges a key that has stayed deleted past its retention:
+   * blobs, history, everything.
+   */
   async alarm(): Promise<void> {
     await this.serialize(async () => {
+      const expires = this.expiresAt();
+      if (expires !== null) {
+        const latest = this.latest();
+        const key = this.ctx.storage.kv.get<string>(KEY_NAME);
+        if (latest && !latest.deleted && key !== undefined) {
+          if (Date.now() < expires) {
+            await this.ctx.storage.setAlarm(expires);
+            return;
+          }
+          await this.markDeleted(key, expires);
+          return;
+        }
+        this.ctx.storage.kv.delete(EXPIRES); // nothing left to expire
+      }
       const latest = this.latest();
       const retention = settings(this.env).deletedRetentionMs;
       // Written again since the delete, or retention turned off: keep it.
@@ -690,7 +769,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         await this.ctx.storage.setAlarm(due);
         return;
       }
-      const key = this.ctx.storage.kv.get<string>("key");
+      const key = this.ctx.storage.kv.get<string>(KEY_NAME);
       if (key === undefined) return;
 
       await this.deleteVersionBlobs(
