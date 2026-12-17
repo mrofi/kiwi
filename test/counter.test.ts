@@ -74,6 +74,13 @@ describe("counters", () => {
     expect((await call(`/kv/${key}`)).status).toBe(404);
   });
 
+  it("refuses a large body without reading it", async () => {
+    const key = fresh();
+    expect((await incr(key, "1".padStart(64, " "))).status).toBe(413);
+    expect((await incr(key, "x".repeat(1_000_000))).status).toBe(413);
+    expect((await call(`/kv/${key}`)).status).toBe(404);
+  });
+
   it("honours If-Match", async () => {
     const key = fresh();
     const v1 = (await incr(key)).headers.get("X-Version-Id")!;

@@ -157,7 +157,10 @@ async function handleKey(
   }
   if (sub === "incr") {
     if (req.method !== "POST") return text(405, "method not allowed", { Allow: "POST" });
-    const raw = new TextDecoder().decode(await req.arrayBuffer()).trim();
+    // An amount is a few bytes: refuse anything bigger before reading it.
+    const body = await readBody(req, 32);
+    if (body === "too-large") return text(413, "the amount to add must be at most 32 bytes");
+    const raw = new TextDecoder().decode(body).trim();
     const delta = raw === "" ? 1 : /^[+-]?\d{1,16}$/.test(raw) ? Number(raw) : NaN;
     if (!Number.isSafeInteger(delta)) return text(400, "send a whole number to add, such as 1 or -5, or no body to add 1");
     const keepVersions = keepVersionsFrom(req, versionCeiling(env, caller));
