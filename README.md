@@ -50,7 +50,8 @@ Every request for a key is routed to that key's Durable Object, so:
   delete marker, the way S3 versioning does, and older versions stay
   readable by id.
 - **Version cap** (`MAX_VERSIONS`). Older versions and their blobs are
-  pruned on each write.
+  pruned on each write. A key can keep fewer with `Kiwi-Max-Versions`, and
+  an API key owner can be allowed more; see [Versions per key](#versions-per-key).
 - **Cleanup of deleted keys** (`DELETED_KEY_RETENTION_DAYS`). A deleted
   key's history stays readable for 30 days by default. After that, an alarm
   purges its blobs and its Durable Object storage.
@@ -95,16 +96,16 @@ Every request for a key is routed to that key's Durable Object, so:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `PUT` | `/kv/{key}` | Create or update. Accepts `If-Match` and `If-None-Match: *`. Values over `STREAM_THRESHOLD` need `Content-Length`; without it the answer is `411` |
+| `PUT` | `/kv/{key}` | Create or update. Accepts `If-Match`, `If-None-Match: *` and `Kiwi-Max-Versions` ([versions per key](#versions-per-key)). Values over `STREAM_THRESHOLD` need `Content-Length`; without it the answer is `411` |
 | `GET` | `/kv/{key}` | Get the latest value |
 | `GET` | `/kv/{key}?version={id}` | Get a specific historical version |
 | `HEAD` | `/kv/{key}` | Get the latest version's headers only |
-| `GET` | `/kv/{key}/versions` | Version history, newest first |
+| `GET` | `/kv/{key}/versions` | Version history, newest first. `Kiwi-Max-Versions` says how many the key keeps |
 | `DELETE` | `/kv/{key}` | Delete. Leaves a delete marker; history stays |
 | `GET` | `/kv?prefix=&cursor=&limit=` | List live keys: `{ keys: [{Key, Size, LastModified, VersionID}], cursor }` |
 | `GET` | `/usage` | API key callers: `{ owner, used, limit }` in bytes. `404` for other callers |
 | `POST` | `/admin/rekey?mode=&profile=&cursor=` | Re-key stored versions (`ADMIN_TOKEN`); see [Rotating the master key](#rotating-the-master-key) |
-| | `/admin/keys`, `/admin/owners` | Manage API keys and storage limits (`ADMIN_TOKEN`); see [API keys](#api-keys) |
+| | `/admin/keys`, `/admin/owners` | Manage API keys, storage limits and version ceilings (`ADMIN_TOKEN`); see [API keys](#api-keys) |
 | `GET` | `/healthz` | Liveness |
 | `GET` | `/readyz` | Readiness: `200` if the storage backend is reachable, `503` if not |
 
@@ -124,7 +125,7 @@ curl -H "$AUTH"        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 
 | Name | Kind | Default | Purpose |
 |---|---|---|---|
-| `MAX_VERSIONS` | var | `10` | Most versions kept per key, delete markers included |
+| `MAX_VERSIONS` | var | `10` | Versions kept per key, delete markers included, unless the key asks for fewer or its owner allows more. At most 1000 |
 | `MAX_VALUE_SIZE` | var | `104857600` (100 MB) | Largest value allowed, in bytes. Larger bodies get `413`. Your Cloudflare plan's request-body limit also applies (100 MB on Free and Pro) |
 | `STREAM_THRESHOLD` | var | `262144` (256 KiB) | Values larger than this stream instead of being buffered. At most 31 MiB. Measured in production, a buffered 1 MiB write used 8 ms of Worker CPU, close to the free plan's 10 ms, while a streamed value of any size used 1–5 ms |
 | `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from storage. Capped at `STREAM_THRESHOLD` |
@@ -206,6 +207,8 @@ curl -H "$A" https://…/admin/keys                 # all keys (never secrets); 
 curl -X DELETE -H "$A" https://…/admin/keys/key_9c1e…
 curl -H "$A" https://…/admin/owners               # owners with limit, keys and bytes used
 curl -X PUT -H "$A" https://…/admin/owners/alice -d '{"limit":"10GB"}'   # or {"limit": null} for none
+curl -X PUT -H "$A" https://…/admin/owners/alice -d '{"maxVersions":50}' # or null for MAX_VERSIONS
+curl -X POST -H "$A" 'https://…/admin/owners/alice/trim?dryRun=1'      # see Versions per key
 curl -X DELETE -H "$A" https://…/admin/owners/alice   # only once it has no keys and no stored data
 ```
 
@@ -227,7 +230,7 @@ The owner then uses the key like `AUTH_TOKEN`:
   Durable Object (`API_KEYS`), never the key itself. A lost key can't be
   shown again: make a new one and delete the old.
 - **Changes take effect within 30 seconds.** Each Worker isolate remembers
-  a key for 30 s, so a deleted key or a changed limit can take that long to
+  a key for 30 s, so a deleted key or a changed limit or ceiling can take that long to
   reach every request. A busy key costs at most one registry lookup per
   isolate every 30 s.
 
@@ -249,6 +252,35 @@ The owner then uses the key like `AUTH_TOKEN`:
   parallel uploads can't overshoot together.
 - **Cost.** An owner's write also writes one row to their usage counter,
   so it counts as 2 SQLite rows instead of 1.
+
+### Versions per key
+
+- **The default.** Every key keeps `MAX_VERSIONS` versions, delete markers
+  included.
+- **A key's own number.** A `PUT` with `Kiwi-Max-Versions: 3` makes that key
+  keep 3 from then on, and `Kiwi-Max-Versions: default` goes back to
+  `MAX_VERSIONS`. Without the header a write leaves the setting as it is.
+  The number must be from 1 to the owner's ceiling: a larger one is refused
+  with `400` (and nothing is written), rather than quietly lowered. The
+  answer to that `PUT`, and `GET /kv/{key}/versions`, carry
+  `Kiwi-Max-Versions` with the number the key keeps.
+- **An owner's ceiling.** By default an owner's keys can ask for at most
+  `MAX_VERSIONS`. `PUT /admin/owners/{owner}` with `{"maxVersions": 50}`
+  lets them ask for up to 50 (at most 1000), without changing the default
+  of keys that don't ask. `null` goes back to `MAX_VERSIONS`.
+- **Lowering a ceiling.** A key set above the new ceiling keeps its setting
+  but is pruned to the ceiling, at its next write or delete. To prune all
+  of an owner's keys now, run `POST /admin/owners/{owner}/trim`. With
+  `?dryRun=1` it only counts what would go (`removed` versions and their
+  `bytes`); add `&max=10` to count for a ceiling you haven't set yet. Each
+  call covers one page of keys (`limit`, default 50) of one `profile`
+  (default `default`); repeat with the `cursor` it returns until it's
+  `null`. Pruned versions are gone for good, and their space comes back to
+  the owner's usage.
+- **Cost.** More versions means more stored bytes, which count toward the
+  owner's storage limit. Looking a version up by id scans the key's rows
+  (there's no index, so writes stay at one row each), which the cap of 1000
+  keeps small.
 
 ## Encryption
 

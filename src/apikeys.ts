@@ -2,8 +2,9 @@
  * API keys managed by the admin (/admin/keys, /admin/owners).
  *
  * Each key belongs to an owner. An owner gets its own namespace, "<owner>/",
- * in the bucket and in Durable Object names, its own usage counter, and an
- * optional storage limit shared by all its keys.
+ * in the bucket and in Durable Object names, its own usage counter, an
+ * optional storage limit shared by all its keys, and an optional version
+ * ceiling: the most versions any of its keys may keep (see maxVersionsFor).
  *
  * Keys are kept in one Durable Object, as SHA-256 hashes only: the secret is
  * shown once, when the key is made. Each isolate remembers a lookup for
@@ -30,8 +31,9 @@ export const ownerProblem = (owner: unknown): string | null =>
       : null;
 
 export type KeyInfo = { id: string; owner: string; name: string | null; createdAt: string };
-export type OwnerInfo = { owner: string; limit: number | null; keys: number; createdAt: string };
-export type Holder = { id: string; owner: string; limit: number | null };
+export type OwnerInfo = { owner: string; limit: number | null; maxVersions: number | null; keys: number; createdAt: string };
+/** maxVersions: the owner's version ceiling, or null for MAX_VERSIONS. */
+export type Holder = { id: string; owner: string; limit: number | null; maxVersions: number | null };
 
 const MEMORY_TTL = 30_000;
 const MISS_TTL = 5_000; // short: a key made a moment ago should work almost at once
@@ -90,16 +92,25 @@ export class ApiKeys extends DurableObject<KiwiEnv> {
       );
       CREATE INDEX IF NOT EXISTS keys_owner ON keys(owner);
     `);
+    // Added after the first release: registries made before it gain the column once.
+    if (!ctx.storage.kv.get<boolean>("owners.max_versions")) {
+      try {
+        ctx.storage.sql.exec("ALTER TABLE owners ADD COLUMN max_versions INTEGER");
+      } catch (err) {
+        if (!/duplicate column/i.test(String(err))) throw err;
+      }
+      ctx.storage.kv.put("owners.max_versions", true);
+    }
   }
 
   lookup(hash: string): Holder | null {
     const row = this.ctx.storage.sql
-      .exec<{ id: string; owner: string; storage_limit: number | null }>(
-        "SELECT k.id, k.owner, o.storage_limit FROM keys k JOIN owners o ON o.owner = k.owner WHERE k.hash = ?",
+      .exec<{ id: string; owner: string; storage_limit: number | null; max_versions: number | null }>(
+        "SELECT k.id, k.owner, o.storage_limit, o.max_versions FROM keys k JOIN owners o ON o.owner = k.owner WHERE k.hash = ?",
         hash,
       )
       .toArray()[0];
-    return row ? { id: row.id, owner: row.owner, limit: row.storage_limit } : null;
+    return row ? { id: row.id, owner: row.owner, limit: row.storage_limit, maxVersions: row.max_versions } : null;
   }
 
   /** Adds a key; creates its owner if new. A given limit (null = none) replaces the owner's. */
@@ -136,6 +147,21 @@ export class ApiKeys extends DurableObject<KiwiEnv> {
     return this.listOwners(owner)[0];
   }
 
+  /**
+   * Sets an owner's version ceiling (null = MAX_VERSIONS), creating the owner
+   * if new. Keys above a lowered ceiling keep their extra versions until
+   * their next write or delete, or until POST /admin/owners/{owner}/trim.
+   */
+  setMaxVersions(owner: string, maxVersions: number | null): OwnerInfo {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO owners (owner, storage_limit, max_versions, created_at) VALUES (?, NULL, ?, ?) ON CONFLICT(owner) DO UPDATE SET max_versions = excluded.max_versions",
+      owner,
+      maxVersions,
+      Date.now(),
+    );
+    return this.listOwners(owner)[0];
+  }
+
   /** Removes an owner with no keys: "deleted", "missing", or "has-keys". */
   deleteOwner(owner: string): "deleted" | "missing" | "has-keys" {
     const keys = this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM keys WHERE owner = ?", owner).one().n;
@@ -145,7 +171,7 @@ export class ApiKeys extends DurableObject<KiwiEnv> {
   }
 
   listOwners(owner?: string): OwnerInfo[] {
-    const sql = `SELECT o.owner, o.storage_limit, o.created_at, COUNT(k.id) AS keys
+    const sql = `SELECT o.owner, o.storage_limit, o.max_versions, o.created_at, COUNT(k.id) AS keys
       FROM owners o LEFT JOIN keys k ON k.owner = o.owner ${owner ? "WHERE o.owner = ?" : ""}
       GROUP BY o.owner ORDER BY o.owner`;
     const rows = owner
@@ -154,6 +180,7 @@ export class ApiKeys extends DurableObject<KiwiEnv> {
     return rows.toArray().map((r) => ({
       owner: r.owner,
       limit: r.storage_limit,
+      maxVersions: r.max_versions,
       keys: r.keys,
       createdAt: new Date(r.created_at).toISOString(),
     }));
@@ -161,4 +188,4 @@ export class ApiKeys extends DurableObject<KiwiEnv> {
 }
 
 type KeyRow = { id: string; owner: string; name: string | null; created_at: number };
-type OwnerRow = { owner: string; storage_limit: number | null; created_at: number; keys: number };
+type OwnerRow = { owner: string; storage_limit: number | null; max_versions: number | null; created_at: number; keys: number };

@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { type KiwiEnv, settings } from "./config";
+import { type KiwiEnv, MAX_VERSIONS_CAP, settings } from "./config";
 import { decrypt, encrypt, importDek, importKey } from "./crypto";
 import { dekAad, encryptionOn, type Keyring, keyring, newDek, unwrapDek, wrapDek, wrappedKeyId } from "./envelope";
 import { decryptStream, encryptStream, maxPlainForCipher, streamCipherSize } from "./stream-crypto";
@@ -76,6 +76,35 @@ export interface PutOptions {
   profile?: string;
   /** For an owner's key: the owner's storage limit in bytes; null or absent = none. */
   storageLimit?: number | null;
+  /** The owner's version ceiling (see VersionLimit); null or absent = MAX_VERSIONS. */
+  maxVersions?: number | null;
+  /**
+   * Sets how many versions this key keeps, from this write on: a number (the
+   * caller checks it against the ceiling), or "default" to go back to
+   * MAX_VERSIONS. Absent = leave the key's setting as it is. Only a write
+   * that succeeds changes it.
+   */
+  keepVersions?: number | "default";
+}
+
+/**
+ * How many versions a key keeps:
+ * - setting: the key's own number (Kiwi-Max-Versions), or null for the default
+ * - applied: what pruning keeps, i.e. the setting (or MAX_VERSIONS), never
+ *   above the owner's ceiling. A key set above a lowered ceiling keeps its
+ *   setting, but is pruned to the ceiling.
+ */
+export interface VersionLimit {
+  setting: number | null;
+  applied: number;
+}
+
+/** Result of trim() for one key: versions above its limit, removed or (dry run) that would be. */
+export interface TrimResult {
+  /** Entries dropped, delete markers included. */
+  removed: number;
+  /** Stored bytes they held (delete markers hold none). */
+  bytes: number;
 }
 
 export type PutResult =
@@ -107,6 +136,9 @@ type NewRow = Omit<Row, "seq" | "blob_gen">;
 /** Paths of a version's copies up to generation `gen` (re-encryption leaves at most one, but a failed delete can leave more). */
 const allGenerations = (key: string, versionId: string, gen: number) =>
   Array.from({ length: gen + 1 }, (_, g) => versionPath(key, versionId, g));
+
+/** Storage key of the key's own version setting (VersionLimit.setting). */
+const KEEP = "keep";
 
 const toMeta = (r: Row): EntryMeta => ({
   versionId: r.version_id,
@@ -147,7 +179,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
 
   /**
    * seq is a plain rowid (no AUTOINCREMENT, so no sqlite_sequence write) and
-   * version_id has no index: looking one up scans at most MAX_VERSIONS rows.
+   * version_id has no index: looking one up scans at most MAX_VERSIONS_CAP rows.
    * Each insert or delete is then exactly one row written. The schema itself
    * lives in schema.ts, with its migrations.
    */
@@ -282,7 +314,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
   }
 
   /** Records a stored version, then does the housekeeping shared by both write paths. */
-  private async commit(key: string, row: NewRow): Promise<PutResult> {
+  private async commit(key: string, row: NewRow, opts: PutOptions): Promise<PutResult> {
     this.ensureTable();
     const inserted = this.sql
       .exec<Row>(
@@ -290,12 +322,15 @@ export class KeyObject extends DurableObject<KiwiEnv> {
         row.version_id, row.etag, row.size, row.content_type, row.updated_at, row.storage_profile, row.enc, row.dek,
       )
       .one();
+    if (opts.keepVersions === "default") this.ctx.storage.kv.delete(KEEP);
+    else if (opts.keepVersions !== undefined) this.ctx.storage.kv.put(KEEP, opts.keepVersions);
+    const keep = this.limit(opts.maxVersions).applied;
     // The write is committed once the row exists. The marker and pruning are
     // housekeeping: they run after the reply, and their failure never turns
     // a success into a 500.
     this.deferred.push(
       () => this.markers.putMarker({ key, versionId: row.version_id, size: row.size, updatedAt: row.updated_at }),
-      () => this.prune(key, settings(this.env).maxVersions),
+      () => this.prune(key, keep),
     );
     return { ok: true, entry: toMeta(inserted) };
   }
@@ -327,7 +362,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       storage_profile: profile,
       enc: sealed ? "env-gcm" : "plain",
       dek: sealed ? sealed.wrapped.buffer : null,
-    });
+    }, opts);
     this.hot = value.byteLength <= settings(this.env).cacheMaxValueSize ? { versionId, value } : null;
     return result;
   }
@@ -415,7 +450,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       storage_profile: profile,
       enc: sealed ? "env-stream" : "plain",
       dek: sealed ? sealed.wrapped.buffer : null,
-    });
+    }, opts);
   }
 
   /**
@@ -479,12 +514,46 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       }));
   }
 
+  /** How many versions this key keeps under an owner ceiling (null or absent = MAX_VERSIONS). */
+  async versionLimit(maxVersions?: number | null): Promise<VersionLimit> {
+    return this.limit(maxVersions);
+  }
+
+  private limit(ceiling?: number | null): VersionLimit {
+    const fallback = settings(this.env).maxVersions;
+    const setting = this.ctx.storage.kv.get<number>(KEEP) ?? null;
+    const top = Math.min(ceiling ?? fallback, MAX_VERSIONS_CAP);
+    return { setting, applied: Math.max(1, Math.min(setting ?? fallback, top)) };
+  }
+
+  /**
+   * Drops the versions above this key's limit under an owner ceiling, as the
+   * next write would, or (dryRun) only counts them. For a lowered ceiling,
+   * so an owner's keys shrink now rather than at their next write.
+   */
+  async trim(key: string, maxVersions: number | null, dryRun = false): Promise<TrimResult> {
+    const count = (keep: number): TrimResult => {
+      if (!this.hasTable) return { removed: 0, bytes: 0 };
+      const old = this.sql
+        .exec<{ size: number; deleted: number }>("SELECT size, deleted FROM versions ORDER BY seq DESC LIMIT -1 OFFSET ?", keep)
+        .toArray();
+      return { removed: old.length, bytes: old.reduce((n, r) => n + (r.deleted ? 0 : r.size), 0) };
+    };
+    if (dryRun) return count(this.limit(maxVersions).applied);
+    return this.serialize(async () => {
+      const keep = this.limit(maxVersions).applied;
+      const result = count(keep);
+      if (result.removed > 0) await this.prune(key, keep);
+      return result;
+    });
+  }
+
   /**
    * Leaves a delete marker, like S3 versioning: history stays readable by
    * version id. Unless DELETED_KEY_RETENTION_DAYS is "never", an alarm then
    * purges the key for good once the retention period has passed.
    */
-  async delete(key: string): Promise<boolean> {
+  async delete(key: string, opts: { maxVersions?: number | null } = {}): Promise<boolean> {
     return this.serialize(async () => {
       if (!this.live()) return false;
       const now = Date.now();
@@ -502,7 +571,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       }
       this.deferred.push(
         () => this.markers.deleteMarker(key),
-        () => this.prune(key, settings(this.env).maxVersions),
+        () => this.prune(key, this.limit(opts.maxVersions).applied),
       );
       return true;
     });

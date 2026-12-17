@@ -1,5 +1,5 @@
-import { type KiwiEnv, settings } from "./config";
-import type { EntryMeta, KeyObject, RekeyResult } from "./key-object";
+import { type KiwiEnv, MAX_VERSIONS_CAP, settings } from "./config";
+import type { EntryMeta, KeyObject, RekeyResult, TrimResult } from "./key-object";
 import type { BlobStore } from "./storage";
 import { adminRegistry, clearKeyCache, createKey, isApiKey, lookupKey, ownerProblem } from "./apikeys";
 import { encryptionOn, keyring } from "./envelope";
@@ -37,7 +37,9 @@ function entryHeaders(e: EntryMeta): Headers {
  * ADMIN_TOKEN (which makes API keys) the /kv routes refuse every request
  * unless ALLOW_ANONYMOUS is explicitly "true".
  */
-type Caller = { ns: ""; owner?: undefined } | { ns: string; owner: string; limit: number | null };
+type Caller =
+  | { ns: ""; owner?: undefined; maxVersions?: undefined }
+  | { ns: string; owner: string; limit: number | null; maxVersions: number | null };
 
 async function authenticate(req: Request, env: KiwiEnv): Promise<Caller | Response> {
   const anonymous = env.ALLOW_ANONYMOUS?.trim().toLowerCase() === "true";
@@ -50,7 +52,7 @@ async function authenticate(req: Request, env: KiwiEnv): Promise<Caller | Respon
   const token = header?.match(/^Bearer (.+)$/)?.[1]?.trim();
   if (token && isApiKey(token)) {
     const holder = await lookupKey(env, token);
-    if (holder) return { ns: holder.owner, owner: holder.owner, limit: holder.limit };
+    if (holder) return { ns: holder.owner, owner: holder.owner, limit: holder.limit, maxVersions: holder.maxVersions };
   } else if (!header && anonymous) {
     return { ns: "" };
   }
@@ -95,6 +97,28 @@ async function readBody(req: Request, limit: number): Promise<ArrayBuffer | "too
   return out.buffer;
 }
 
+/** The most versions a caller's keys may keep: its owner's ceiling, or MAX_VERSIONS. */
+const versionCeiling = (env: KiwiEnv, caller: Caller) =>
+  Math.min(caller.maxVersions ?? settings(env).maxVersions, MAX_VERSIONS_CAP);
+
+const MAX_VERSIONS_HEADER = "Kiwi-Max-Versions";
+
+/**
+ * A PUT's Kiwi-Max-Versions header: a whole number from 1 to the caller's
+ * ceiling, or "default" to go back to MAX_VERSIONS. Above the ceiling is
+ * refused rather than lowered, so a client never keeps fewer versions than
+ * it asked for without knowing.
+ */
+function keepVersionsFrom(req: Request, ceiling: number): number | "default" | undefined | Response {
+  const raw = req.headers.get(MAX_VERSIONS_HEADER)?.trim();
+  if (raw === undefined) return undefined;
+  if (raw.toLowerCase() === "default") return "default";
+  const n = /^\d{1,7}$/.test(raw) ? Number(raw) : NaN;
+  if (!(n >= 1)) return text(400, `${MAX_VERSIONS_HEADER} must be a whole number from 1 to ${ceiling}, or "default"`);
+  if (n > ceiling) return text(400, `${MAX_VERSIONS_HEADER} can be at most ${ceiling} for this key`);
+  return n;
+}
+
 async function handleKey(
   req: Request,
   env: KiwiEnv,
@@ -126,7 +150,10 @@ async function handleKey(
 
   if (sub === "versions") {
     if (req.method !== "GET") return text(405, "method not allowed", { Allow: "GET" });
-    return json(await stub.versions());
+    const [list, keep] = await Promise.all([stub.versions(), stub.versionLimit(caller.maxVersions)]);
+    const res = json(list);
+    res.headers.set(MAX_VERSIONS_HEADER, String(keep.applied));
+    return res;
   }
   if (sub !== undefined) return text(404, "not found");
 
@@ -161,6 +188,8 @@ async function handleKey(
       if (size !== null && (!Number.isSafeInteger(size) || size < 0)) return text(400, "invalid Content-Length");
       if (size !== null && size > maxValueSize) return text(413, `value exceeds maximum size of ${maxValueSize} bytes`);
 
+      const keepVersions = keepVersionsFrom(req, versionCeiling(env, caller));
+      if (keepVersions instanceof Response) return keepVersions;
       const ifMatch = req.headers.get("If-Match");
       const opts = {
         ifMatch: ifMatch ? unquote(ifMatch) : undefined,
@@ -168,6 +197,8 @@ async function handleKey(
         contentType: req.headers.get("Content-Type"),
         profile,
         storageLimit: caller.owner ? caller.limit : null,
+        maxVersions: caller.maxVersions ?? null,
+        keepVersions,
       };
 
       let result;
@@ -197,10 +228,14 @@ async function handleKey(
         }
         return text(412, "precondition failed", result.current ? { "X-Version-Id": result.current.versionId } : undefined);
       }
-      return new Response(null, { status: 200, headers: entryHeaders(result.entry) });
+      const headers = entryHeaders(result.entry);
+      if (keepVersions !== undefined) {
+        headers.set(MAX_VERSIONS_HEADER, String((await stub.versionLimit(caller.maxVersions)).applied));
+      }
+      return new Response(null, { status: 200, headers });
     }
     case "DELETE":
-      await stub.delete(key);
+      await stub.delete(key, { maxVersions: caller.maxVersions ?? null });
       return new Response(null, { status: 204 });
     default:
       return text(405, "method not allowed", { Allow: "GET, HEAD, PUT, DELETE" });
@@ -277,6 +312,12 @@ function limitFrom(v: unknown): number | null | "bad" {
   return n === null ? "bad" : n;
 }
 
+/** A version ceiling from a request body: 1 to MAX_VERSIONS_CAP, or null for MAX_VERSIONS. */
+function versionsFrom(v: unknown): number | null | "bad" {
+  if (v === null) return null;
+  return Number.isSafeInteger(v) && (v as number) >= 1 && (v as number) <= MAX_VERSIONS_CAP ? (v as number) : "bad";
+}
+
 async function readJson(req: Request): Promise<Record<string, unknown> | null> {
   try {
     const body = await req.json();
@@ -293,7 +334,8 @@ async function readJson(req: Request): Promise<Record<string, unknown> | null> {
  *   DELETE /admin/keys/{id}
  *   GET    /admin/owners                                  → owners, with limit and usage
  *   GET    /admin/owners/{owner}
- *   PUT    /admin/owners/{owner}  {limit}                 → sets the limit (null = none), creating the owner
+ *   PUT    /admin/owners/{owner}  {limit?, maxVersions?}  → sets the limit and/or version ceiling (null = none / MAX_VERSIONS), creating the owner
+ *   POST   /admin/owners/{owner}/trim                     → prunes the owner's keys to their limits now (see handleTrim)
  *   DELETE /admin/owners/{owner}                          → only once it has no keys and no stored data
  */
 async function handleAdminKeys(req: Request, env: KiwiEnv, url: URL, path: string): Promise<Response> {
@@ -355,11 +397,17 @@ async function handleAdminKeys(req: Request, env: KiwiEnv, url: URL, path: strin
     }
     if (req.method !== "PUT") return text(405, "method not allowed", { Allow: "GET, PUT, DELETE" });
     const body = await readJson(req);
-    if (!body || !("limit" in body)) return text(400, 'body must be {"limit": "5GB"} or {"limit": null}');
-    const limit = limitFrom(body.limit);
+    if (!body || !("limit" in body || "maxVersions" in body)) {
+      return text(400, 'body must set limit and/or maxVersions, e.g. {"limit": "5GB"} or {"maxVersions": 50}');
+    }
+    const limit = "limit" in body ? limitFrom(body.limit) : undefined;
     if (limit === "bad") return text(400, 'limit must be a size such as "5GB" or 1000000, or null for none');
-    clearKeyCache();
-    return json(await reg.setLimit(id!, limit));
+    const maxVersions = "maxVersions" in body ? versionsFrom(body.maxVersions) : undefined;
+    if (maxVersions === "bad") return text(400, `maxVersions must be a whole number from 1 to ${MAX_VERSIONS_CAP}, or null for MAX_VERSIONS`);
+    let owner = limit !== undefined ? await reg.setLimit(id!, limit) : undefined;
+    if (maxVersions !== undefined) owner = await reg.setMaxVersions(id!, maxVersions);
+    clearKeyCache(); // this isolate at once; others within 30 s
+    return json(owner);
   }
   return text(404, "not found");
 }
@@ -408,6 +456,67 @@ async function handleRekey(req: Request, env: KiwiEnv, url: URL): Promise<Respon
   return Response.json({ mode, profile, keys: page.keys.length, ...totals, errors, cursor: page.cursor });
 }
 
+/**
+ * POST /admin/owners/{owner}/trim?dryRun=1&max=&profile=default&cursor=…&limit=50
+ *
+ * Prunes one page of an owner's keys to their version limits under the
+ * owner's ceiling now, rather than at each key's next write: for after the
+ * ceiling was lowered. Returns totals and the cursor for the next page (null
+ * when done). With dryRun=1 nothing is removed and only counted; max then
+ * counts under that ceiling instead of the owner's (e.g. a planned one).
+ */
+async function handleTrim(req: Request, env: KiwiEnv, url: URL, rawOwner: string): Promise<Response> {
+  if (req.method !== "POST") return text(405, "method not allowed", { Allow: "POST" });
+  let owner: string;
+  try {
+    owner = decodeURIComponent(rawOwner);
+  } catch {
+    return text(400, "invalid path");
+  }
+  const bad = ownerProblem(owner);
+  if (bad) return text(400, bad);
+  const dryRun = ["1", "true"].includes(url.searchParams.get("dryRun") ?? "");
+  const rawMax = url.searchParams.get("max");
+  let ceiling: number | null;
+  if (rawMax !== null) {
+    if (!dryRun) return text(400, "max needs dryRun=1: a real trim uses the owner's own ceiling");
+    const n = versionsFrom(/^\d+$/.test(rawMax) ? Number(rawMax) : NaN);
+    if (n === "bad" || n === null) return text(400, `max must be a whole number from 1 to ${MAX_VERSIONS_CAP}`);
+    ceiling = n;
+  } else {
+    const [o] = await adminRegistry(env).listOwners(owner);
+    if (!o) return text(404, "no such owner");
+    ceiling = o.maxVersions;
+  }
+  const profile = url.searchParams.get("profile") ?? "default";
+  if (!profileNames(env).includes(profile)) return text(400, `unknown profile: ${profile}`);
+  const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 50, 1), 200);
+  const cursor = url.searchParams.get("cursor") || undefined;
+
+  const dir = `${nsDir(owner)}${VERSION_PREFIX}`;
+  const page = await blobStore(env, profile).listPrefixes(dir, { cursor }, limit);
+  const keys = page.prefixes.map((p) => joinKey(owner, p.slice(dir.length, -1)));
+  const totals: TrimResult & { keysTrimmed: number } = { removed: 0, bytes: 0, keysTrimmed: 0 };
+  const errors: Array<{ key: string; error: string }> = [];
+  const queue = [...keys];
+  await Promise.all(
+    Array.from({ length: 4 }, async () => {
+      for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
+        try {
+          const r = await (env.KEYS.getByName(key) as DurableObjectStub<KeyObject>).trim(key, ceiling, dryRun);
+          totals.removed += r.removed;
+          totals.bytes += r.bytes;
+          if (r.removed > 0) totals.keysTrimmed++;
+        } catch (err) {
+          console.error("kiwi: trim failed for a key:", err);
+          errors.push({ key, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+    }),
+  );
+  return json({ owner, dryRun, maxVersions: ceiling, profile, keys: keys.length, ...totals, errors, cursor: page.cursor ?? null });
+}
+
 async function handleList(env: KiwiEnv, url: URL, caller: Caller): Promise<Response> {
   const prefix = url.searchParams.get("prefix") ?? "";
   const cursor = url.searchParams.get("cursor") ?? undefined;
@@ -453,6 +562,8 @@ export default {
           return text(401, "unauthorized", { "WWW-Authenticate": 'Bearer realm="kiwi"' });
         }
         if (path === "/admin/rekey") return await handleRekey(req, env, url);
+        const trim = path.match(/^\/admin\/owners\/([^/]+)\/trim$/);
+        if (trim) return await handleTrim(req, env, url, trim[1]);
         if (/^\/admin\/(keys|owners)(\/|$)/.test(path)) return await handleAdminKeys(req, env, url, path);
         return text(404, "not found");
       }
