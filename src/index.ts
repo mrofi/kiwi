@@ -184,6 +184,48 @@ async function handleKey(
     res.headers.set(MAX_VERSIONS_HEADER, String(keep.applied));
     return res;
   }
+  if (sub === "incr") {
+    if (req.method !== "POST") return text(405, "method not allowed", { Allow: "POST" });
+    // An amount is a few bytes: refuse anything bigger before reading it.
+    const body = await readBody(req, 32);
+    if (body === "too-large") return text(413, "the amount to add must be at most 32 bytes");
+    const raw = new TextDecoder().decode(body).trim();
+    const delta = raw === "" ? 1 : /^[+-]?\d{1,16}$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isSafeInteger(delta)) return text(400, "send a whole number to add, such as 1 or -5, or no body to add 1");
+    const keepVersions = keepVersionsFrom(req, versionCeiling(env, caller));
+    if (keepVersions instanceof Response) return keepVersions;
+    const expiresAt = expiresAtFrom(req);
+    if (expiresAt instanceof Response) return expiresAt;
+    const ifMatch = req.headers.get("If-Match");
+    const result = await stub.incr(key, delta, {
+      ifMatch: ifMatch ? unquote(ifMatch) : undefined,
+      profile,
+      storageLimit: caller.owner ? caller.limit : null,
+      maxVersions: caller.maxVersions ?? null,
+      keepVersions,
+      // Unlike a PUT, an increment without an expiry keeps the key's own.
+      expiresAt: expiresAt ?? "keep",
+    });
+    if (!result.ok) {
+      if (result.reason === "not-a-number") return text(409, "the key's value is not a whole number");
+      if (result.reason === "overflow") return text(409, `the result would be outside ±${Number.MAX_SAFE_INTEGER}`);
+      if (result.reason === "quota") {
+        return text(507, `storage limit reached: ${result.used} of ${result.limit} bytes used`, {
+          "X-Storage-Used": String(result.used),
+          "X-Storage-Limit": String(result.limit),
+        });
+      }
+      if (result.reason === "too-large") return text(413, `value exceeds this key's storage limit of ${result.limit} bytes`);
+      const current = "current" in result ? result.current : null;
+      return text(412, "precondition failed", current ? { "X-Version-Id": current.versionId } : undefined);
+    }
+    const headers = entryHeaders(result.entry);
+    headers.set("Content-Type", "text/plain; charset=utf-8");
+    if (keepVersions !== undefined) {
+      headers.set(MAX_VERSIONS_HEADER, String((await stub.versionLimit(caller.maxVersions)).applied));
+    }
+    return new Response(String(result.value), { status: 200, headers });
+  }
   if (sub !== undefined) return text(404, "not found");
 
   switch (req.method) {

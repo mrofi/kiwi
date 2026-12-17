@@ -58,6 +58,9 @@ Every request for a key is routed to that key's Durable Object, so:
 - **Expiring keys.** A `PUT` with `Kiwi-Expires-In: <seconds>` or
   `Kiwi-Expires-At: <unix seconds>` makes the value expire, for sessions,
   locks and one-time codes. See [Expiring keys](#expiring-keys).
+- **Counters.** `POST /kv/{key}/incr` adds to a whole number and answers
+  with the new value, without losing a count under concurrent calls. See
+  [Counters](#counters).
 - **Compare-and-swap.** `If-Match: <versionId>` updates the key only if
   that version is still current. `If-None-Match: *` creates the key only
   if it does not exist. Either one fails with `412` when its condition
@@ -103,6 +106,7 @@ Every request for a key is routed to that key's Durable Object, so:
 | `GET` | `/kv/{key}` | Get the latest value |
 | `GET` | `/kv/{key}?version={id}` | Get a specific historical version |
 | `HEAD` | `/kv/{key}` | Get the latest version's headers only |
+| `POST` | `/kv/{key}/incr` | Add the whole number in the body (default `1`, may be negative) and answer with the new value. Accepts `If-Match`, `Kiwi-Max-Versions`, and `Kiwi-Expires-In` or `Kiwi-Expires-At` ([counters](#counters)) |
 | `GET` | `/kv/{key}/versions` | Version history, newest first. `Kiwi-Max-Versions` says how many the key keeps |
 | `DELETE` | `/kv/{key}` | Delete. Leaves a delete marker; history stays |
 | `GET` | `/kv?prefix=&cursor=&limit=` | List live keys: `{ keys: [{Key, Size, LastModified, VersionID}], cursor }` |
@@ -265,8 +269,9 @@ The owner then uses the key like `AUTH_TOKEN`:
   future and at most 10 years away; anything else is refused with `400`,
   and nothing is written.
 - **Every write decides.** A `PUT` without either header makes the new
-  value permanent, and a `PUT` with one sets a new expiry. `DELETE` drops
-  the expiry along with the value.
+  value permanent, and a `PUT` with one sets a new expiry. An
+  [increment](#counters) keeps the expiry unless it sends one. `DELETE`
+  drops the expiry along with the value.
 - **Reading it.** The answer to the `PUT`, and every `GET` and `HEAD` of
   the latest value, carry `Kiwi-Expires-At` in Unix seconds. Older versions
   read by `?version=` never carry it.
@@ -282,6 +287,34 @@ The owner then uses the key like `AUTH_TOKEN`:
   writing the same `Kiwi-Expires-At` again stores nothing more. Each expiry
   runs the alarm once (one Durable Object request) to remove the key. A key
   without an expiry costs nothing extra.
+
+### Counters
+
+```bash
+curl -H "$AUTH" -X POST https://kiwi.example.workers.dev/kv/page.views/incr          # → 1
+curl -H "$AUTH" -X POST https://kiwi.example.workers.dev/kv/page.views/incr -d '-5'  # → -4
+```
+
+- **What it does.** Reads the key's value as a whole number, adds the
+  amount in the body (`1` if the body is empty), writes the sum as a new
+  version and answers `200` with it as `text/plain`, plus the usual version
+  headers. A missing or deleted key counts as `0`.
+- **Nothing is lost.** Each key's writes run one at a time, so 100
+  concurrent calls of `+1` always add 100.
+- **Plain values.** The value is stored as text, so `GET` reads it as
+  `42`, and a `PUT` of `41` can be counted on from.
+- **Windows.** An increment keeps the key's expiry. Send `Kiwi-Expires-In`
+  or `Kiwi-Expires-At` with it to set a new one. For a rate limit per
+  minute, send the end of the current minute as `Kiwi-Expires-At` on every
+  call: the deadline is the same each time, so it costs nothing more, and
+  the count starts again from `0` once the key expires.
+- **Refusals.** A body that isn't a whole number gets `400`, and one over
+  32 bytes gets `413` before it is read. A value that isn't a whole number,
+  or a sum beyond ±9007199254740991, gets `409` and is left as it was.
+  `If-Match` fails with `412` as on a `PUT`.
+- **Cost.** Each call is a write: a new version (pruned like any other),
+  one Durable Object request, and the few bytes it stores counted toward
+  the owner's storage limit.
 
 ### Versions per key
 
