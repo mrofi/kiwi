@@ -40,7 +40,19 @@ export type KiwiEnv = Omit<Env, "BUCKET"> & {
   STORAGE_ROUTES?: unknown;
 };
 
+/**
+ * The most versions any key may keep, whatever MAX_VERSIONS, an owner's
+ * ceiling or a key's own setting says. Looking up a version by id scans the
+ * key's rows (version_id has no index: an index would add a row write to
+ * every PUT), so this keeps that scan small.
+ */
+export const MAX_VERSIONS_CAP = 1000;
+
 export interface Settings {
+  /**
+   * Versions a key keeps unless it asks for another number (Kiwi-Max-Versions),
+   * and the most it may ask for when its owner has no ceiling of its own.
+   */
   maxVersions: number;
   /** Largest value accepted at all (streamed or not). */
   maxValueSize: number;
@@ -92,7 +104,7 @@ export const RPC_MAX_BUFFERED = 31 * 1024 * 1024;
 export function settings(env: KiwiEnv): Settings {
   const streamThreshold = Math.min(int(env.STREAM_THRESHOLD, 256 * 1024), RPC_MAX_BUFFERED);
   return {
-    maxVersions: Math.max(1, int(env.MAX_VERSIONS, 10)),
+    maxVersions: Math.min(Math.max(1, int(env.MAX_VERSIONS, 10)), MAX_VERSIONS_CAP),
     maxValueSize: int(env.MAX_VALUE_SIZE, 100 * 1024 * 1024),
     streamThreshold,
     // Only buffered values are cached, so the cache limit can't exceed the threshold.
