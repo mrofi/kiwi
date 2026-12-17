@@ -137,6 +137,7 @@ curl -H "$AUTH"        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 | `MAX_VALUE_SIZE` | var | `104857600` (100 MB) | Largest value allowed, in bytes. Larger bodies get `413`. Your Cloudflare plan's request-body limit also applies (100 MB on Free and Pro) |
 | `STREAM_THRESHOLD` | var | `262144` (256 KiB) | Values larger than this stream instead of being buffered. At most 31 MiB. Measured in production, a buffered 1 MiB write used 8 ms of Worker CPU, close to the free plan's 10 ms, while a streamed value of any size used 1–5 ms |
 | `CACHE_MAX_VALUE_SIZE` | var | `262144` (256 KiB) | Largest value kept in a Durable Object's memory. Bigger values are always read from storage. Capped at `STREAM_THRESHOLD` |
+| `VERSION_OVERHEAD_BYTES` | var | `0` | Bytes each stored version counts toward its owner's [storage limit](#storage-limits) on top of its value, for the row, blob and listing entry every version costs. Delete markers count nothing. At most 1 MiB. Set it before owners store data: changing it later leaves existing counts off by the difference |
 | `DELETED_KEY_RETENTION_DAYS` | var | `30` | Days a deleted key keeps its history before it is purged. `never` keeps it forever |
 | `LOCATION_HINT` | var | *(empty)* | Region where a key's Durable Object is created on first use: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. Empty means near the first request. Unknown values are logged and ignored |
 | `AUTH_TOKEN` | secret | *(unset)* | Bearer token for the shared namespace on `/kv` routes. If neither it nor `ADMIN_TOKEN` is set, `/kv` answers `503` |
@@ -249,6 +250,9 @@ The owner then uses the key like `AUTH_TOKEN`:
   `null` for no limit. New owners have no limit.
 - **What counts.** Every version an owner keeps: history up to
   `MAX_VERSIONS`, plus deleted keys still within their retention period.
+  Each version counts its value's bytes, plus `VERSION_OVERHEAD_BYTES` if
+  set, so that empty or tiny values can't add up to an unlimited number
+  of keys.
   Space comes back as old versions are pruned and deleted keys are purged.
   Lower `MAX_VERSIONS` to make a limit go further.
 - **When it's full.** A write that would go over gets `507 Insufficient

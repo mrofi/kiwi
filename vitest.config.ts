@@ -89,6 +89,11 @@ export default defineConfig({
         test: { name: "default", include: ["test/*.test.ts"] },
       },
       {
+        // Storage counted with a fixed cost per version.
+        plugins: [worker({ MAX_VERSIONS: "3", ADMIN_TOKEN: "admin", VERSION_OVERHEAD_BYTES: "100" })],
+        test: { name: "overhead", include: ["test/overhead/*.test.ts"] },
+      },
+      {
         // Same worker with both secrets set.
         plugins: [
           worker({

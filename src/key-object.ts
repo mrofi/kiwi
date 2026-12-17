@@ -111,7 +111,7 @@ export interface VersionLimit {
 export interface TrimResult {
   /** Entries dropped, delete markers included. */
   removed: number;
-  /** Stored bytes they held (delete markers hold none). */
+  /** Storage they counted: value bytes plus VERSION_OVERHEAD_BYTES each (delete markers count none). */
   bytes: number;
 }
 
@@ -317,7 +317,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     }
     for (const [profile, paths] of byProfile) await blobStore(this.env, profile).deleteBlobs(paths);
     // These versions no longer count towards the namespace's storage.
-    await this.usageFor(key)?.credit(rows.reduce((n, r) => n + r.size, 0));
+    const overhead = settings(this.env).versionOverhead;
+    await this.usageFor(key)?.credit(rows.reduce((n, r) => n + r.size + overhead, 0));
   }
 
   /** The master keys; throws when a version is encrypted but none is configured. */
@@ -477,9 +478,11 @@ export class KeyObject extends DurableObject<KiwiEnv> {
    * Runs a write within its namespace's storage limit: reserves the bytes
    * first, then commits them if the write succeeded or releases them if not.
    */
-  private async withQuota(key: string, bytes: number, opts: PutOptions, write: () => Promise<PutResult>): Promise<PutResult> {
+  private async withQuota(key: string, size: number, opts: PutOptions, write: () => Promise<PutResult>): Promise<PutResult> {
     const usage = this.usageFor(key);
     if (!usage) return write();
+    // Each write is one new version: its value plus the fixed cost of a version.
+    const bytes = size + settings(this.env).versionOverhead;
     const r = await usage.reserve(bytes, opts.storageLimit ?? null);
     if (!r.ok) return { ok: false, reason: "quota", used: r.used, limit: r.limit };
     let result: PutResult;
@@ -637,7 +640,8 @@ export class KeyObject extends DurableObject<KiwiEnv> {
       const old = this.sql
         .exec<{ size: number; deleted: number }>("SELECT size, deleted FROM versions ORDER BY seq DESC LIMIT -1 OFFSET ?", keep)
         .toArray();
-      return { removed: old.length, bytes: old.reduce((n, r) => n + (r.deleted ? 0 : r.size), 0) };
+      const overhead = settings(this.env).versionOverhead;
+      return { removed: old.length, bytes: old.reduce((n, r) => n + (r.deleted ? 0 : r.size + overhead), 0) };
     };
     if (dryRun) return count(this.limit(maxVersions).applied);
     return this.serialize(async () => {
