@@ -1,7 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { clearKeyCache } from "../src/apikeys";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { addressGroup, ApiKeys, clearKeyCache } from "../src/apikeys";
 import type { KiwiEnv } from "../src/config";
 import type { KeyObject } from "../src/key-object";
 import { rawBlob, settle } from "./helpers";
@@ -91,8 +91,93 @@ describe("admin key registry", () => {
     expect((await admin(`/owners/${alice.owner}`, "DELETE")).status).toBe(404);
   });
 
+  it("keeps an owner whose values are all empty until they are purged", async () => {
+    const alice = await owner();
+    const key = fresh();
+    await put(alice.token, key, "");
+    expect((await usage(alice.token)).used).toBe(0);
+    await admin(`/keys/${alice.id}`, "DELETE");
+    const res = await admin(`/owners/${alice.owner}`, "DELETE");
+    expect(res.status).toBe(409);
+    expect(await res.text()).toMatch(/still has values stored/);
+
+    // Same for a value homed in another region's bucket.
+    const bob = await owner();
+    await put(bob.token, `id:${key}`, "");
+    await admin(`/keys/${bob.id}`, "DELETE");
+    expect((await admin(`/owners/${bob.owner}`, "DELETE")).status).toBe(409);
+
+    const again = (await (await admin("/keys", "POST", { owner: alice.owner })).json()) as { id: string; secret: string };
+    await call(`/kv/${key}`, { method: "DELETE", headers: as(again.secret) });
+    await admin(`/keys/${again.id}`, "DELETE");
+    const full = `${alice.owner}/${key}`;
+    await runInDurableObject(keyStub(full), (_i, s) => {
+      s.storage.sql.exec("UPDATE versions SET updated_at = updated_at - ?", 31 * 864e5);
+    });
+    await runDurableObjectAlarm(keyStub(full));
+    expect((await admin(`/owners/${alice.owner}`, "DELETE")).status).toBe(204);
+  });
+
   it("refuses unknown keys", async () => {
     for (const t of ["kiwi_unknown", "not-a-key"]) expect((await call("/kv/x", { headers: as(t) })).status).toBe(401);
+  });
+});
+
+describe("unknown keys", () => {
+  const from = (ip: string, token: string) => call("/kv/x", { headers: { ...as(token), "CF-Connecting-IP": ip } });
+  /** How many lookups reach the registry while `fn` runs. */
+  const lookups = async (fn: () => Promise<unknown>) => {
+    const spy = vi.spyOn(ApiKeys.prototype, "lookup");
+    await fn();
+    const n = spy.mock.calls.length;
+    spy.mockRestore();
+    return n;
+  };
+  const many = async (ip: string, count: number) => {
+    const statuses: number[] = [];
+    for (let i = 0; i < count; i++) statuses.push((await from(ip, `kiwi_${fresh("no")}`)).status);
+    return statuses;
+  };
+
+  it("stop reaching the registry once an address has sent too many", async () => {
+    let statuses: number[] = [];
+    expect(await lookups(async () => void (statuses = await many("192.0.2.1", 60)))).toBe(50);
+    expect(statuses).toEqual([...Array(50).fill(401), ...Array(10).fill(429)]);
+    expect((await from("192.0.2.1", "kiwi_another")).headers.get("Retry-After")).toBe("10");
+    expect((await from("192.0.2.2", "kiwi_another")).status).toBe(401); // another address has its own count
+  });
+
+  it("don't affect keys in use, and real keys don't count", async () => {
+    const used = await owner();
+    expect((await from("192.0.2.3", used.token)).status).toBe(404);
+    // More real keys than the count allows, each sent twice at once.
+    const keys = await Promise.all(Array.from({ length: 60 }, () => owner()));
+    for (let i = 0; i < keys.length; i += 20) {
+      const res = await Promise.all(keys.slice(i, i + 20).flatMap((k) => [from("192.0.2.3", k.token), from("192.0.2.3", k.token)]));
+      expect(res.every((r) => r.status === 404)).toBe(true);
+    }
+    await many("192.0.2.3", 50);
+    expect((await from("192.0.2.3", "kiwi_one-more")).status).toBe(429);
+    expect((await from("192.0.2.3", used.token)).status).toBe(404);
+  });
+
+  it("are looked up again in the next window", async () => {
+    await many("192.0.2.4", 50);
+    expect((await from("192.0.2.4", "kiwi_later")).status).toBe(429);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_001);
+    try {
+      expect((await from("192.0.2.4", "kiwi_later")).status).toBe(401);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("are counted by IPv4 address or IPv6 /64", () => {
+    expect(addressGroup("192.0.2.1")).toBe("192.0.2.1");
+    expect(addressGroup("2001:db8:1:2:3:4:5:6")).toBe("2001:db8:1:2");
+    expect(addressGroup("2001:DB8:0001:2::9")).toBe("2001:db8:1:2");
+    expect(addressGroup("2001:db8::1")).toBe("2001:db8:0:0");
+    expect(addressGroup("::1")).toBe("0:0:0:0");
   });
 });
 

@@ -1,7 +1,7 @@
 import { type KiwiEnv, MAX_VERSIONS_CAP, settings } from "./config";
 import type { EntryMeta, KeyObject, RekeyResult, TrimResult } from "./key-object";
 import type { BlobStore } from "./storage";
-import { adminRegistry, clearKeyCache, createKey, isApiKey, lookupKey, ownerProblem } from "./apikeys";
+import { adminRegistry, clearKeyCache, createKey, isApiKey, lookupKey, ownerProblem, UNKNOWN_WINDOW_MS } from "./apikeys";
 import { encryptionOn, keyring } from "./envelope";
 import { blobStore, joinKey, nsDir, profileLocationHint, profileNames, routeFor, VERSION_PREFIX } from "./storage";
 import { parseSize } from "./size";
@@ -52,7 +52,10 @@ async function authenticate(req: Request, env: KiwiEnv): Promise<Caller | Respon
   if (env.AUTH_TOKEN && bearerIs(req, env.AUTH_TOKEN)) return { ns: "" };
   const token = header?.match(/^Bearer (.+)$/)?.[1]?.trim();
   if (token && isApiKey(token)) {
-    const holder = await lookupKey(env, token);
+    const holder = await lookupKey(env, token, req.headers.get("CF-Connecting-IP"));
+    if (holder === "throttled") {
+      return text(429, "too many unknown API keys from this address", { "Retry-After": String(UNKNOWN_WINDOW_MS / 1000) });
+    }
     if (holder) return { ns: holder.owner, owner: holder.owner, limit: holder.limit, maxVersions: holder.maxVersions };
   } else if (!header && anonymous) {
     return { ns: "" };
@@ -463,6 +466,12 @@ async function handleAdminKeys(req: Request, env: KiwiEnv, url: URL, path: strin
       const { used, reserved } = await env.USAGE.getByName(id!).usage();
       if (used > 0 || reserved > 0) {
         return text(409, `owner still has ${used} bytes stored (deleted keys count until purged after their retention period)`);
+      }
+      // Empty values count no bytes, so look for stored versions too.
+      const dir = `${nsDir(id!)}${VERSION_PREFIX}`;
+      const stored = await Promise.all(profileNames(env).map((p) => blobStore(env, p).listPrefixes(dir, {}, 1)));
+      if (stored.some((page) => page.prefixes.length > 0)) {
+        return text(409, "owner still has values stored (deleted keys count until purged after their retention period)");
       }
       const result = await reg.deleteOwner(id!);
       if (result === "missing") return text(404, "no such owner");
