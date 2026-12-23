@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p test",
     "test": "vitest run",
     "test:s3": "bash scripts/test-s3.sh",
+    "drill": "vitest run --project drill --reporter=default",
     "rekey": "node scripts/rekey.mjs"
   },
   "devDependencies": {
