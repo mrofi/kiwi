@@ -37,8 +37,46 @@ export type Holder = { id: string; owner: string; limit: number | null; maxVersi
 
 const MEMORY_TTL = 30_000;
 const MISS_TTL = 5_000; // short: a key made a moment ago should work almost at once
-type Cached = { value: Holder | null; until: number };
-const remembered = new Map<string, Cached>();
+const MAX_REMEMBERED = 10_000;
+/** Real keys and refused tokens are kept apart, so refused ones never push real ones out. */
+const holders = new Map<string, { value: Holder; until: number }>();
+const refused = new Map<string, number>(); // hash → until
+
+/**
+ * How many tokens that turn out not to be keys this isolate looks up for one
+ * address per window. The registry is one object shared by every owner, so
+ * lookups that end in a 401 are kept few. Lookups that find a key don't count.
+ */
+const UNKNOWN_PER_WINDOW = 50;
+export const UNKNOWN_WINDOW_MS = 10_000;
+const unknown = new Map<string, { hashes: Set<string>; until: number }>();
+
+/** Adds to a map, dropping its oldest entry when it is full. */
+function remember<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key); // so that a refreshed entry counts as new
+  if (map.size >= MAX_REMEMBERED) map.delete(map.keys().next().value!);
+  map.set(key, value);
+}
+
+/** What unknown tokens are counted by: an IPv4 address, or an IPv6 /64, which one client can hold whole. */
+export function addressGroup(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  const [head, tail] = ip.toLowerCase().split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const zeros = tail === undefined ? 0 : Math.max(0, 8 - left.length - right.length);
+  const groups = [...left, ...Array<string>(zeros).fill("0"), ...right];
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":");
+}
+
+/** Counts a token's lookup against its address; false when the address has none left. */
+function allowLookup(group: string, hash: string): boolean {
+  let w = unknown.get(group);
+  if (!w || w.until <= Date.now()) remember(unknown, group, (w = { hashes: new Set(), until: Date.now() + UNKNOWN_WINDOW_MS }));
+  if (!w.hashes.has(hash) && w.hashes.size >= UNKNOWN_PER_WINDOW) return false;
+  w.hashes.add(hash);
+  return true;
+}
 
 async function sha256(s: string): Promise<string> {
   const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
@@ -47,14 +85,31 @@ async function sha256(s: string): Promise<string> {
 
 const registry = (env: KiwiEnv) => env.API_KEYS.getByName("registry") as DurableObjectStub<ApiKeys>;
 
-/** The owner of an API key and its limit, or null for an unknown or deleted key. */
-export async function lookupKey(env: KiwiEnv, token: string): Promise<Holder | null> {
+/**
+ * The owner of an API key and its limit, or null for an unknown or deleted
+ * key. Given the caller's address, answers "throttled" instead of looking up
+ * yet another new token once that address has sent too many that aren't keys.
+ * A key this isolate has already seen is never throttled.
+ */
+export async function lookupKey(env: KiwiEnv, token: string): Promise<Holder | null>;
+export async function lookupKey(env: KiwiEnv, token: string, address: string | null): Promise<Holder | null | "throttled">;
+export async function lookupKey(env: KiwiEnv, token: string, address: string | null = null): Promise<Holder | null | "throttled"> {
   const hash = await sha256(token);
-  const hit = remembered.get(hash);
+  const hit = holders.get(hash);
   if (hit && hit.until > Date.now()) return hit.value;
+  if ((refused.get(hash) ?? 0) > Date.now()) return null;
+
+  const group = address && !hit ? addressGroup(address) : null;
+  if (group && !allowLookup(group, hash)) return "throttled";
   const value = await registry(env).lookup(hash);
-  if (remembered.size > 10_000) remembered.clear(); // bound memory; lookups are cheap to redo
-  remembered.set(hash, { value, until: Date.now() + (value ? MEMORY_TTL : MISS_TTL) });
+  if (value) {
+    if (group) unknown.get(group)?.hashes.delete(hash);
+    refused.delete(hash);
+    remember(holders, hash, { value, until: Date.now() + MEMORY_TTL });
+  } else {
+    holders.delete(hash);
+    remember(refused, hash, Date.now() + MISS_TTL);
+  }
   return value;
 }
 
@@ -70,7 +125,9 @@ export const adminRegistry = registry;
 
 /** For tests: forget remembered lookups. */
 export function clearKeyCache(): void {
-  remembered.clear();
+  holders.clear();
+  refused.clear();
+  unknown.clear();
 }
 
 /** The key registry: one object for the whole store. */

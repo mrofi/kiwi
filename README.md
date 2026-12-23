@@ -230,9 +230,9 @@ The owner then uses the key like `AUTH_TOKEN`:
   through listing, and can't reach the shared namespace of `AUTH_TOKEN`.
   An owner can have several keys, which share its data and its limit.
 - **Deleting an owner** is refused (`409`) while it still has keys, or
-  bytes stored. Deleted keys count until they are purged after their
-  retention period, so an owner's name is never reused over someone
-  else's data.
+  anything stored, empty values included. Deleted keys count until they are
+  purged after their retention period, so an owner's name is never reused
+  over someone else's data.
 - **Owner names** are 1–64 letters, digits, `_` or `-`. `ver` and `kv` are
   taken by the shared namespace's folders.
 - **Only hashes are stored.** Kiwi keeps a SHA-256 hash of each key in one
@@ -242,6 +242,12 @@ The owner then uses the key like `AUTH_TOKEN`:
   a key for 30 s, so a deleted key or a changed limit or ceiling can take that long to
   reach every request. A busy key costs at most one registry lookup per
   isolate every 30 s.
+- **Unknown keys are throttled.** An address that sends more than 50
+  different `kiwi_…` tokens that aren't keys within 10 seconds gets `429`
+  with `Retry-After` for new ones. Keys already in use from that address keep
+  working. IPv6 addresses are counted by their /64, and each Worker isolate
+  counts on its own, so this isn't a rate limit for your store: for that,
+  use Cloudflare's rate limiting rules.
 
 ### Storage limits
 
