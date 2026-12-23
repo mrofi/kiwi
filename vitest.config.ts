@@ -105,6 +105,18 @@ export default defineConfig({
         ],
         test: { name: "secure", include: ["test/secure/*.test.ts"] },
       },
+      {
+        // The zero-day drill of docs/zero-day.md, alone in its own store.
+        plugins: [
+          worker({
+            MAX_VERSIONS: "3",
+            AUTH_TOKEN: "drill-token",
+            ADMIN_TOKEN: "drill-admin",
+            ENCRYPTION_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+          }),
+        ],
+        test: { name: "drill", include: ["test/drill/*.test.ts"] },
+      },
     ],
   },
 });

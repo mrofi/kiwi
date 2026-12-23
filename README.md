@@ -793,8 +793,15 @@ echo "ALLOW_ANONYMOUS=true" > .dev.vars   # local only; .dev.vars is gitignored
 pnpm dev          # local worker with simulated R2 and Durable Objects
 pnpm test         # vitest in workerd; a second project runs with auth + encryption on
 pnpm test:s3      # the API and storage tests against a throwaway S3 server (Versity Gateway, in Docker or Podman)
+pnpm drill        # only the zero-day drill (also part of pnpm test); see docs/zero-day.md
 pnpm typecheck
 ```
+
+## When something goes wrong
+
+[Handling a zero-day](docs/zero-day.md) covers a flaw that is being used
+before there is a fix: how to contain it, find out what was touched, rotate,
+restore and reopen. `pnpm drill` runs those steps on made-up data.
 
 ## Trade-offs and edge cases
 
