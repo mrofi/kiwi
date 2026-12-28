@@ -9,6 +9,11 @@ const fresh = () => `schema-${Date.now()}-${n++}`;
 const stubFor = (key: string) => env.KEYS.getByName(key) as DurableObjectStub<KeyObject>;
 const bytes = (s: string) => new TextEncoder().encode(s).buffer as ArrayBuffer;
 
+// The table as first released. Never changes: tables made then are still out there.
+const CREATE_V1 = `CREATE TABLE versions (seq INTEGER PRIMARY KEY, version_id TEXT NOT NULL, etag TEXT NOT NULL,
+  size INTEGER NOT NULL, content_type TEXT, updated_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+  storage_profile TEXT NOT NULL DEFAULT 'default', enc TEXT NOT NULL DEFAULT 'plain')`;
+
 // Two example migrations, the kinds a real one would be.
 const addNote: Migration = (sql) => sql.exec("ALTER TABLE versions ADD COLUMN note TEXT NOT NULL DEFAULT 'none'");
 const indexUpdated: Migration = (sql) => sql.exec("CREATE INDEX versions_updated ON versions (updated_at)");
@@ -21,12 +26,12 @@ const columns = (s: DurableObjectState) =>
   s.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('versions')").toArray().map((c) => c.name);
 
 describe("schema migrations", () => {
-  it("records the latest version on new tables (version 1 alone would need no record)", async () => {
+  it("records the latest version on new tables", async () => {
     expect(latestVersion()).toBe(1 + MIGRATIONS.length);
     const key = fresh();
     await stubFor(key).put(key, bytes("x"));
     await runInDurableObject(stubFor(key), (_i, s) => {
-      expect(s.storage.kv.get("schema")).toBe(MIGRATIONS.length ? latestVersion() : undefined);
+      expect(s.storage.kv.get("schema")).toBe(latestVersion());
     });
   });
 
@@ -38,9 +43,7 @@ describe("schema migrations", () => {
     const key = fresh();
     await runInDurableObject(stubFor(key), (_i, s) => {
       // A table as first released, with a row, and no recorded version.
-      s.storage.sql.exec(`CREATE TABLE versions (seq INTEGER PRIMARY KEY, version_id TEXT NOT NULL, etag TEXT NOT NULL,
-        size INTEGER NOT NULL, content_type TEXT, updated_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
-        storage_profile TEXT NOT NULL DEFAULT 'default', enc TEXT NOT NULL DEFAULT 'plain')`);
+      s.storage.sql.exec(CREATE_V1);
       s.storage.sql.exec("INSERT INTO versions (version_id, etag, size, updated_at) VALUES ('v', 'e', 4, 1)");
       expect(migrate(s.storage)).toBe(1);
       expect(s.storage.kv.get("schema")).toBe(base);
@@ -99,12 +102,27 @@ describe("schema migrations", () => {
     });
   });
 
-  it("creates new tables directly at the latest version", async () => {
+  it("makes a new table in one statement, the same as one upgraded through every migration", async () => {
+    // Column by column, plus any indexes or triggers.
+    const shape = (s: DurableObjectState) => ({
+      columns: s.storage.sql.exec("SELECT * FROM pragma_table_info('versions')").toArray(),
+      others: s.storage.sql.exec("SELECT type, name, sql FROM sqlite_master WHERE tbl_name = 'versions' AND type <> 'table' ORDER BY name").toArray(),
+    });
     const key = fresh();
     await runInDurableObject(stubFor(key), (_i, s) => {
-      createTable(s.storage, [addNote, indexUpdated]);
-      expect(columns(s)).toContain("note");
-      expect(s.storage.kv.get("schema")).toBe(3);
+      s.storage.sql.exec(CREATE_V1);
+      migrate(s.storage);
+      const upgraded = shape(s);
+      s.storage.sql.exec("DROP TABLE versions");
+      s.storage.kv.delete("schema");
+
+      // Rows written: two for the table, whatever the number of migrations, and one for its version.
+      let rows = 0;
+      const sql = { exec: (q: string) => void (rows += s.storage.sql.exec(q).rowsWritten) } as unknown as SqlStorage;
+      createTable({ sql, kv: s.storage.kv, transactionSync: (f) => s.storage.transactionSync(f) });
+      expect(rows).toBe(2);
+      expect(shape(s)).toEqual(upgraded);
+      expect(migrate(s.storage)).toBe(latestVersion()); // nothing left to run
       s.storage.sql.exec("DROP TABLE versions");
       s.storage.kv.delete("schema");
     });

@@ -5,15 +5,20 @@
  * upgraded on its own, when the object next wakes: the constructor runs any
  * pending migrations, atomically, before the object serves a request.
  *
- * Adding a migration: append a function to MIGRATIONS. Never edit or reorder
- * one that has been deployed, because tables already upgraded by it would
- * not run it again. Keep migrations cheap: they run on a key's first request
- * after a deploy, inside that request's latency.
+ * A new key's table is made at the latest version in one statement
+ * (CREATE_LATEST): each statement that changes a table is a row written, and
+ * every new key would pay for the whole history again.
+ *
+ * Adding a migration: append a function to MIGRATIONS and make the same change
+ * in CREATE_LATEST (a test compares the two). Never edit or reorder a migration
+ * that has been deployed, because tables already upgraded by it would not run
+ * it again. Keep migrations cheap: they run on a key's first request after a
+ * deploy, inside that request's latency.
  */
 
-/** The table as first released: schema version 1. Later changes are migrations, not edits here. */
-const CREATE_V1 = `
-  CREATE TABLE IF NOT EXISTS versions (
+/** The table at the latest version, columns in the order the migrations added them. */
+const CREATE_LATEST = `
+  CREATE TABLE versions (
     seq          INTEGER PRIMARY KEY,
     version_id   TEXT    NOT NULL,
     etag         TEXT    NOT NULL,
@@ -22,12 +27,14 @@ const CREATE_V1 = `
     updated_at   INTEGER NOT NULL,
     deleted      INTEGER NOT NULL DEFAULT 0,
     storage_profile TEXT NOT NULL DEFAULT 'default',
-    enc          TEXT    NOT NULL DEFAULT 'plain'
+    enc          TEXT    NOT NULL DEFAULT 'plain',
+    dek          BLOB,
+    blob_gen     INTEGER NOT NULL DEFAULT 0
   )`;
 
 export type Migration = (sql: SqlStorage) => void;
 
-/** MIGRATIONS[i] upgrades a table from schema version i + 1 to i + 2. Append only. */
+/** MIGRATIONS[i] upgrades a table from schema version i + 1 to i + 2. Append only. Version 1 had the columns up to enc. */
 export const MIGRATIONS: readonly Migration[] = [
   // v2, envelope encryption. dek: the version's data key, wrapped by the
   // master key (NULL for plain and legacy values). blob_gen: bumped each time
@@ -45,15 +52,11 @@ type Storage = Pick<DurableObjectStorage, "sql" | "kv" | "transactionSync">;
 
 export const latestVersion = (migrations: readonly Migration[] = MIGRATIONS) => 1 + migrations.length;
 
-/**
- * Creates the table at the latest schema version. Version 1 needs no record,
- * so until the first migration exists this costs no extra row write.
- */
-export function createTable(storage: Storage, migrations: readonly Migration[] = MIGRATIONS): void {
+/** Creates a new key's table at the latest schema version, and records that version. */
+export function createTable(storage: Storage): void {
   storage.transactionSync(() => {
-    storage.sql.exec(CREATE_V1);
-    for (const m of migrations) m(storage.sql);
-    if (migrations.length > 0) storage.kv.put(VERSION_KEY, latestVersion(migrations));
+    storage.sql.exec(CREATE_LATEST);
+    storage.kv.put(VERSION_KEY, latestVersion());
   });
 }
 
