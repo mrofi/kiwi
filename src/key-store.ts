@@ -137,6 +137,12 @@ export type IncrResult =
   | { ok: false; reason: "not-a-number" | "overflow" }
   | Exclude<PutResult, { ok: true }>;
 
+/**
+ * Versions a purge removes at a time. Each is a storage call or more, and
+ * Cloudflare stops a run at 50 of them on the free plan: what is removed is
+ * noted after each step, so a run that is stopped leaves less for the next one.
+ */
+const PURGE_STEP = 10;
 /** The longest value incr() will read as a number: "-9007199254740991" with room for whitespace. */
 const MAX_COUNTER_BYTES = 32;
 
@@ -167,6 +173,8 @@ export interface Change {
   patch?: { seq: number } & Partial<Pick<Row, "dek" | "enc" | "blob_gen" | "etag">>;
   /** Removes the versions up to this seq. */
   dropTo?: number;
+  /** With dropTo: their blobs are deleted already, so they needn't be kept in `gone`. */
+  cleaned?: boolean;
   /** The key's own version setting; null clears it. */
   keep?: number | null;
   /** When the latest value expires (epoch ms); null = never. */
@@ -823,12 +831,26 @@ export class KeyStore {
     });
   }
 
-  /** Removes the key for good: every version's blobs, its listing marker and its index. */
+  /**
+   * Removes the key for good: every version's blobs, the oldest first, its
+   * listing marker and its index. The newest version goes last: until then the
+   * index still says that the key has ended, and a purge that failed goes on
+   * from where it stopped. Storage is given back last in each step, so nothing
+   * is given back twice.
+   */
   private async purge(key: string, keepMarker = false): Promise<void> {
-    const rows = this.index.list();
-    await this.deleteBlobs(key, [...rows, ...(this.index.gone ?? [])]);
-    await this.credit(key, rows);
+    await this.deleteGone(key);
+    let rows = this.index.list();
+    while (rows.length > PURGE_STEP) {
+      const old = rows.slice(-PURGE_STEP);
+      await this.deleteBlobs(key, old);
+      await this.index.change(key, { dropTo: old[0].seq, cleaned: true });
+      await this.credit(key, old);
+      rows = this.index.list();
+    }
+    await this.deleteBlobs(key, rows);
     if (!keepMarker) await this.markers.deleteMarker(key); // an expiry still has one; after a DELETE, in case its removal failed
+    await this.credit(key, rows);
     await this.index.clear(key);
     this.hot = null;
   }
