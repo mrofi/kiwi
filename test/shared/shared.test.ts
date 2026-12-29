@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearKeyCache } from "../../src/apikeys";
 import type { KiwiEnv, SharedTables } from "../../src/config";
 import { keyApi } from "../../src/key-api";
-import type { SharedKeys } from "../../src/shared-keys";
+import { placeOf, type SharedKeys } from "../../src/shared-keys";
 import { blobStore } from "../../src/storage";
 import { ownStub, rawBlob, sharedStub } from "../helpers";
 
@@ -74,19 +74,19 @@ describe("what a shared table writes", () => {
   async function rows(full: string, fn: () => Promise<unknown>): Promise<number> {
     await inTable(full, (inst) => {
       const { sql } = inst.table;
-      inst.counted = [];
-      inst.table.sql = { exec: (...a: unknown[]) => (inst.counted.push(sql.exec(...a)), inst.counted.at(-1)) };
+      inst.cursors = [];
+      inst.table.sql = { exec: (...a: unknown[]) => (inst.cursors.push(sql.exec(...a)), inst.cursors.at(-1)) };
       inst.uncount = () => (inst.table.sql = sql);
       for (const o of inst.open.values()) o.index.table = inst.table;
     });
     await fn();
     return inTable(full, (inst) => {
       inst.uncount();
-      return inst.counted.reduce((w: number, c: { rowsWritten: number }) => w + c.rowsWritten, 0);
+      return inst.cursors.reduce((w: number, c: { rowsWritten: number }) => w + c.rowsWritten, 0);
     });
   }
 
-  it("two rows for a new key and one for every later write, however full the history", async () => {
+  it("one row for a write, new key or not, however full the history", async () => {
     const alice = await owner();
     await alice.put("first", "makes the table");
     const full = `${alice.name}/k`;
@@ -94,7 +94,7 @@ describe("what a shared table writes", () => {
       expect((await alice.put("k", body, headers)).status).toBe(200);
       await sharedStub(full).settle(full);
     };
-    expect(await rows(full, write("1"))).toBe(2);
+    expect(await rows(full, write("1"))).toBe(1);
     for (const v of ["2", "3", "4", "5"]) expect(await rows(full, write(v))).toBe(1); // MAX_VERSIONS is 3
     expect(await alice.versions("k")).toHaveLength(3);
     expect(await rows(full, () => alice.read("k"))).toBe(0);
@@ -112,7 +112,218 @@ describe("what a shared table writes", () => {
   });
 });
 
-describe("storage counted in batches", () => {
+describe("a namespace's total, kept beside its keys", () => {
+  /** What the object does for the total during fn: calls to a UsageObject, and times it is stored. */
+  async function work(full: string, fn: () => Promise<unknown>): Promise<{ calls: number; stored: number }> {
+    await inTable(full, (inst, s) => {
+      const { usage } = inst;
+      const { put } = s.storage.kv;
+      inst.seen = { calls: 0, stored: 0 };
+      inst.usage = () => new Proxy(usage.call(inst), { get: (t: any, name) => (...a: unknown[]) => (inst.seen.calls++, t[name](...a)) });
+      s.storage.kv.put = (...a: [string, unknown]) => (inst.seen.stored++, put.apply(s.storage.kv, a));
+      inst.unwatch = () => ((inst.usage = usage), (s.storage.kv.put = put));
+    });
+    try {
+      await fn();
+    } finally {
+      await inTable(full, (inst) => void inst.unwatch());
+    }
+    return inTable(full, (inst) => inst.seen);
+  }
+  /** As if the object was stopped and started again. */
+  const restart = (full: string) =>
+    inTable(full, (inst) => {
+      inst.open.clear();
+      Object.assign(inst, { total: undefined, exact: false, recountAt: 0, unsaved: { changes: 0, bytes: 0 }, held: 0 });
+    });
+  const sum = (full: string) => inTable(full, (_i, s) => s.storage.sql.exec<{ n: number }>("SELECT COALESCE(SUM(bytes), 0) AS n FROM keys").one().n);
+
+  it("counts every write at once, with no call and seldom a row", async () => {
+    const alice = await owner("10000");
+    const full = `${alice.name}/any`;
+    await alice.put("first", "1");
+    const { calls, stored } = await work(full, async () => {
+      for (let i = 0; i < 60; i++) expect((await alice.put(`k${i % 30}`, "22")).status).toBe(200);
+      expect(await alice.used()).toBe(121);
+      await alice.kv("k0", { method: "DELETE" });
+      await sharedStub(`${alice.name}/k0`).settle(`${alice.name}/k0`);
+    });
+    expect(calls).toBe(0);
+    expect(stored).toBe(1); // of 61 changes
+    // MAX_VERSIONS is 3: the delete marker is the third, and nothing was dropped.
+    expect(await alice.used()).toBe(121);
+    expect(await sum(full)).toBe(121);
+    expect((await call(`/admin/owners/${alice.name}`, { headers: as("admin") }).then((r) => r.json()) as { used: number }).used).toBe(121);
+  });
+
+  it("stores the total with a large value at once", async () => {
+    const alice = await owner();
+    await alice.put("first", "1");
+    expect((await work(`${alice.name}/any`, () => alice.put("big", "x".repeat(70_000)))).stored).toBe(1);
+  });
+
+  it("holds the limit exactly, for writes that come together too", async () => {
+    const alice = await owner("1000");
+    const full = `${alice.name}/any`;
+    await alice.put("first", "x".repeat(100));
+    const results = await Promise.all(Array.from({ length: 20 }, (_, i) => alice.put(`k${i}`, "x".repeat(100))));
+    expect(results.filter((r) => r.status === 200)).toHaveLength(9);
+    expect(results.filter((r) => r.status === 507)).toHaveLength(11);
+    expect(await alice.used()).toBe(1000);
+    expect((await alice.put("more", "y")).status).toBe(507);
+    // Nothing is held any more once they are done.
+    expect(await inTable(full, (inst) => inst.held)).toBe(0);
+  });
+
+  it("gives back what a refused or failed write held", async () => {
+    const alice = await owner("1000");
+    const full = `${alice.name}/any`;
+    await alice.put("k", "12345");
+    expect((await alice.put("k", "no", { "If-None-Match": "*" })).status).toBe(412);
+    const store = blobStore(kenv) as any;
+    store.putBlob = () => Promise.reject(new Error("bucket unavailable"));
+    try {
+      expect((await alice.put("k", "lost")).status).toBeGreaterThanOrEqual(500);
+    } finally {
+      delete store.putBlob;
+    }
+    expect(await inTable(full, (inst) => inst.held)).toBe(0);
+    expect(await alice.used()).toBe(5);
+  });
+
+  it("finds what was forgotten when the object stopped", async () => {
+    const alice = await owner("100");
+    const full = `${alice.name}/any`;
+    await alice.put("a", "12345"); // stored with the first key
+    await alice.put("b", "12345"); // only in memory
+    await restart(full);
+    // Reading the usage always gives the right total.
+    expect(await alice.used()).toBe(10);
+    await alice.put("c", "12345");
+    await restart(full);
+    // A write goes by the total stored last...
+    expect((await sharedStub(full).stored(alice.name, true))!.used).toBe(10);
+    expect((await alice.put("d", "x".repeat(90))).status).toBe(200);
+    expect(await sum(full)).toBe(105);
+    expect((await alice.put("e", "1")).status).toBe(507);
+    // ...until it is time to add it all up again.
+    await restart(full);
+    await inTable(full, (_i, s) => s.storage.kv.put("total", { ...s.storage.kv.get<object>("total"), n: 0, at: Date.now() - 1 }));
+    await alice.put("a", "123456");
+    await inTable(full, (inst) => inst.recounting);
+    expect(await inTable(full, (inst) => [inst.total, inst.exact])).toEqual([await sum(full), true]);
+  });
+
+  it("adds up many keys in steps, with the changes made meanwhile", async () => {
+    const alice = await owner();
+    const full = `${alice.name}/any`;
+    await Promise.all(Array.from({ length: 40 }, (_, i) => alice.put(`k${i}`, "12345", { "Kiwi-Max-Versions": "1" })));
+    await restart(full);
+    await inTable(full, (inst) => (inst.page = 3));
+    const [used] = await Promise.all([
+      alice.used(),
+      ...Array.from({ length: 40 }, (_, i) => (i % 2 ? alice.put(`k${i}`, "123") : alice.put(`new${i}`, "1234567"))),
+    ]);
+    expect(used).toBeGreaterThan(0);
+    await Promise.all((await alice.keys()).map((k) => sharedStub(`${alice.name}/${k}`).settle(`${alice.name}/${k}`)));
+    expect(await alice.used()).toBe(20 * 5 + 20 * 3 + 20 * 7);
+    expect(await sum(full)).toBe(300);
+  });
+
+  it("counts an owner's writes in progress before the owner can be deleted", async () => {
+    const alice = await owner();
+    await alice.put("k", "");
+    await inTable(`${alice.name}/k`, (inst) => (inst.held = 5));
+    expect((await call(`/admin/owners/${alice.name}`, { method: "DELETE", headers: as("admin") })).status).toBe(409);
+    await inTable(`${alice.name}/k`, (inst) => (inst.held = 0));
+  });
+});
+
+describe("two keys with the same place in the table", () => {
+  it("keeps them apart, through restarts, deletes and expiries", async () => {
+    const alice = await owner();
+    const full = (k: string) => `${alice.name}/${k}`;
+    const reopen = () => inTable(full("a"), (inst) => inst.open.clear());
+    // Every key wants the same place.
+    await inTable(full("a"), (inst) => (inst.table.place = () => 7));
+    const keys = ["a", "b", "c"];
+    for (const k of keys) await alice.put(k, `${k}1`);
+    await reopen();
+    for (const k of keys) await alice.put(k, `${k}22`);
+    await reopen();
+    for (const k of keys) expect(await alice.read(k)).toBe(`${k}22`);
+    for (const k of keys) expect(await alice.versions(k)).toHaveLength(2);
+    expect((await alice.kv("d")).status).toBe(404);
+    const ids = () => inTable(full("a"), (_i, s) => s.storage.sql.exec<{ id: number; key: string }>("SELECT id, key FROM keys ORDER BY id DESC").toArray().map((r) => [r.key.split("/")[1], r.id]));
+    expect(await ids()).toEqual([["a", 7], ["b", -1], ["c", -2]]);
+
+    // The key in the shared place goes for good; the others are still found, and it can come back.
+    const purge = async (k: string) => {
+      await alice.put(k, "x", { "Kiwi-Expires-In": "60" });
+      await sharedStub(full(k)).settle(full(k));
+      await inTable(full(k), (inst, s) => {
+        inst.open.clear();
+        const { data } = s.storage.sql.exec<{ data: string }>("SELECT data FROM keys WHERE key = ?", full(k)).one();
+        s.storage.sql.exec("UPDATE keys SET data = ?, wake = 1 WHERE key = ?", JSON.stringify({ ...JSON.parse(data), e: 1 }), full(k));
+        inst.notBefore = 0;
+      });
+      await inTable(full(k), (inst) => inst.alarm());
+      expect((await alice.kv(k)).status).toBe(404);
+    };
+    await purge("a");
+    await reopen();
+    expect(await alice.read("b")).toBe("b22");
+    expect(await alice.read("c")).toBe("c22");
+    await alice.put("a", "again");
+    await purge("b");
+    await reopen();
+    expect(await ids()).toEqual([["a", 7], ["c", -2]]);
+    expect(await inTable(full("a"), (_i, s) => s.storage.sql.exec("SELECT key FROM clashes").toArray())).toEqual([{ key: full("c") }]);
+    expect([await alice.read("a"), await alice.read("c")]).toEqual(["again", "c22"]);
+    expect(await alice.used()).toBe("again".length + "c1".length + "c22".length);
+  });
+
+  it("never changes a key's place", () => {
+    // Stored keys are looked for there: a new hash would lose them all.
+    expect([placeOf(""), placeOf("alice/user:1"), placeOf("alice/ключ")]).toEqual([3338908027751811, 4733245563633039, 5355127936520436]);
+    const seen = new Set(Array.from({ length: 200_000 }, (_, i) => placeOf(`alice/user:${i}:cart`)));
+    expect(seen.size).toBe(200_000);
+    expect(Math.min(...[...seen].slice(0, 50_000))).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("a table from before keys had a place of their own", () => {
+  it("is rewritten once, with everything in it", async () => {
+    const alice = await owner();
+    const full = `${alice.name}/any`;
+    await alice.put("k", "one");
+    await alice.put("k", "two", { "Kiwi-Max-Versions": "2" });
+    await alice.put("temp", "12345", { "Kiwi-Expires-In": "600" });
+    const before = [await alice.versions("k"), await alice.versions("temp")];
+    await inTable(full, (inst, s) => {
+      const { sql, kv } = s.storage;
+      const rows = sql.exec<{ key: string; wake: number | null; data: string }>("SELECT key, wake, data FROM keys").toArray();
+      sql.exec("DROP TABLE keys");
+      sql.exec("CREATE TABLE keys (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, wake INTEGER, data TEXT NOT NULL)");
+      sql.exec("CREATE INDEX keys_wake ON keys (wake) WHERE wake IS NOT NULL");
+      for (const r of rows) sql.exec("INSERT INTO keys (key, wake, data) VALUES (?, ?, ?)", r.key, r.wake, r.data);
+      kv.delete("total");
+      inst.open.clear();
+      Object.assign(inst, { total: undefined, exact: false });
+      inst.upgrade();
+      inst.upgrade(); // nothing more to do
+    });
+    expect([await alice.versions("k"), await alice.versions("temp")]).toEqual(before);
+    expect(await alice.read("k")).toBe("two");
+    expect(await alice.used()).toBe(11);
+    expect((await rowIn(`${alice.name}/temp`))!.wake).toBeGreaterThan(Date.now());
+    expect(await inTable(full, (_i, s) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE name LIKE 'old%'").toArray())).toEqual([]);
+  });
+});
+
+describe("storage counted in batches, while keys are moving", () => {
+  beforeEach(() => mode("move"));
+
   /** Runs fn and gives back the calls to the counter: [added, released] each. */
   async function sent(full: string, fn: () => Promise<unknown>): Promise<number[][]> {
     const calls: number[][] = [];
@@ -369,6 +580,8 @@ describe("the same answers as an object per key", () => {
       else await both((s, k) => s.get(k) as Promise<unknown>);
       await ownStub(ka).settle();
       await sharedStub(kb).settle(kb);
+      const { used } = (await runInDurableObject(kenv.USAGE.getByName(`${base}a`), (_i, s) => ({ used: s.storage.kv.get<number>("used") ?? 0 })));
+      expect(await inTable(kb, (inst) => inst.total), `total after step ${step}, call ${what}`).toBe(used);
       const lists = await Promise.all([a(ka).versions(), b(kb).versions()]);
       const plain = (l: any[]) => l.map((v) => [v.Size, v.IsDeleteMarker, v.Profile]);
       expect(plain(lists[1]), `versions after step ${step}, call ${what}`).toEqual(plain(lists[0]));
@@ -451,17 +664,23 @@ describe("moving keys", () => {
     for (const k of all) expect(await ownHas(`${alice.name}/${k}`), k).toBe(false);
     mode("on");
     expect(await look()).toEqual(before);
+    expect(await alice.used()).toBe(used);
+    await alice.put("late", "12345"); // counted by the table alone
+    all.push("late");
+    Object.assign(before, await look());
 
     mode("back");
+    expect(await alice.used()).toBe(used + 5);
     expect((await moveAll()).errors).toEqual([]);
     for (const k of all) {
       expect(await ownHas(`${alice.name}/${k}`), k).toBe(true);
       expect(await rowIn(`${alice.name}/${k}`), k).toBeNull();
     }
+    await settled(`${alice.name}/any`);
+    expect(await alice.used()).toBe(used + 5);
     mode("off");
     expect(await look()).toEqual(before);
-    await settled(`${alice.name}/any`);
-    expect(await alice.used()).toBe(used);
+    expect(await alice.used()).toBe(used + 5);
     // An expiring key has its own alarm again.
     expect(await runInDurableObject(ownStub(`${alice.name}/temp`), (_i, s) => s.storage.getAlarm())).toBe(Number(before.expires) * 1000);
     // And there once more, over what is left in memory.

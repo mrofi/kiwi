@@ -198,7 +198,7 @@ export interface KeyIndex {
   forgetGone?(): void;
 }
 
-/** A namespace's storage counter: UsageObject, or a batcher in front of it. */
+/** A namespace's storage counter: UsageObject, a batcher in front of it, or the shared table that has all its keys. */
 export interface Accounts {
   reserve(bytes: number, limit: number | null): Promise<Reservation>;
   commit(bytes: number): Promise<void>;
