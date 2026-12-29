@@ -515,6 +515,7 @@ async function handleRekey(req: Request, env: KiwiEnv, url: URL): Promise<Respon
   const cursor = url.searchParams.get("cursor") || undefined;
   if (cursor && !decodePos(cursor)) return text(400, "invalid cursor");
 
+  const hint = profileLocationHint(env, profile); // an object made by this call lives near the data, not near the caller
   const page = await sweepPage(blobStore(env, profile), cursor, limit);
   const totals: RekeyResult = { versions: 0, rewrapped: 0, reencrypted: 0, skipped: 0, needsReencrypt: 0 };
   const errors: Array<{ key: string; error: string }> = [];
@@ -524,7 +525,7 @@ async function handleRekey(req: Request, env: KiwiEnv, url: URL): Promise<Respon
     Array.from({ length: 4 }, async () => {
       for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
         try {
-          const r = await keyApi(env, key).rekey(key, mode);
+          const r = await keyApi(env, key, hint).rekey(key, mode);
           totals.versions += r.versions;
           totals.rewrapped += r.rewrapped;
           totals.reencrypted += r.reencrypted;
@@ -558,6 +559,7 @@ async function handleMove(req: Request, env: KiwiEnv, url: URL): Promise<Respons
   const cursor = url.searchParams.get("cursor") || undefined;
   if (cursor && !decodePos(cursor)) return text(400, "invalid cursor");
 
+  const hint = profileLocationHint(env, profile); // an object made by this call lives near the data, not near the caller
   const page = await sweepPage(blobStore(env, profile), cursor, limit);
   const errors: Array<{ key: string; error: string }> = [];
   const queue = [...page.keys];
@@ -565,7 +567,7 @@ async function handleMove(req: Request, env: KiwiEnv, url: URL): Promise<Respons
     Array.from({ length: 8 }, async () => {
       for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
         try {
-          await keyApi(env, key).adopt(key);
+          await keyApi(env, key, hint).adopt(key);
         } catch (err) {
           console.error("kiwi: moving a key failed:", err);
           errors.push({ key, error: err instanceof Error ? err.message : String(err) });
@@ -614,6 +616,7 @@ async function handleTrim(req: Request, env: KiwiEnv, url: URL, rawOwner: string
   const cursor = url.searchParams.get("cursor") || undefined;
 
   const dir = `${nsDir(owner)}${VERSION_PREFIX}`;
+  const hint = profileLocationHint(env, profile);
   const page = await blobStore(env, profile).listPrefixes(dir, { cursor }, limit);
   const keys = page.prefixes.map((p) => joinKey(owner, p.slice(dir.length, -1)));
   const totals: TrimResult & { keysTrimmed: number } = { removed: 0, bytes: 0, keysTrimmed: 0 };
@@ -623,7 +626,7 @@ async function handleTrim(req: Request, env: KiwiEnv, url: URL, rawOwner: string
     Array.from({ length: 4 }, async () => {
       for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
         try {
-          const r = await keyApi(env, key).trim(key, ceiling, dryRun);
+          const r = await keyApi(env, key, hint).trim(key, ceiling, dryRun);
           totals.removed += r.removed;
           totals.bytes += r.bytes;
           if (r.removed > 0) totals.keysTrimmed++;
