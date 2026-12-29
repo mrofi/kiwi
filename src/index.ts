@@ -314,9 +314,12 @@ async function handleKey(
       }
       return new Response(null, { status: 200, headers });
     }
-    case "DELETE":
-      await stub.delete(key, { maxVersions: caller.maxVersions ?? null });
+    case "DELETE": {
+      const ifMatch = req.headers.get("If-Match");
+      const result = await stub.delete(key, { ifMatch: ifMatch ? unquote(ifMatch) : undefined, maxVersions: caller.maxVersions ?? null });
+      if (!result.ok) return text(412, "precondition failed", result.current ? { "X-Version-Id": result.current.versionId } : undefined);
       return new Response(null, { status: 204 });
+    }
     default:
       return text(405, "method not allowed", { Allow: "GET, HEAD, PUT, DELETE" });
   }

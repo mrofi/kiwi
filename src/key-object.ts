@@ -2,14 +2,14 @@ import { DurableObject } from "cloudflare:workers";
 import { type KiwiEnv, sharedTables } from "./config";
 import {
   type Accounts, type Change, countedBytes, type Entry, type EntryMeta, type IncrResult, type KeyIndex, type KeyState, KeyStore,
-  type ObjectVersion, type PutOptions, type PutResult, type RekeyResult, type Row, type TrimResult, type VersionLimit, wakeFor,
+  type DeleteOptions, type DeleteResult, type ObjectVersion, type PutOptions, type PutResult, type RekeyResult, type Row, type TrimResult, type VersionLimit, wakeFor,
 } from "./key-store";
 import { createTable, migrate } from "./schema";
 import { sharedKeys } from "./shared-keys";
 import { splitKey } from "./storage";
 
 export type {
-  Entry, EntryMeta, IncrResult, ObjectVersion, PutOptions, PutResult, RekeyResult, TrimResult, VersionLimit,
+  DeleteOptions, DeleteResult, Entry, EntryMeta, IncrResult, ObjectVersion, PutOptions, PutResult, RekeyResult, TrimResult, VersionLimit,
 } from "./key-store";
 
 /** Storage key of the key's own version setting (VersionLimit.setting). */
@@ -200,7 +200,7 @@ export class KeyObject extends DurableObject<KiwiEnv> {
     return (await this.ready()).versionLimit(maxVersions);
   }
 
-  async delete(key: string, opts?: { maxVersions?: number | null }): Promise<boolean> {
+  async delete(key: string, opts?: DeleteOptions): Promise<DeleteResult> {
     return (await this.ready(key)).delete(key, opts);
   }
 

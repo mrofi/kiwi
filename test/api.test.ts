@@ -61,6 +61,31 @@ describe("kv", () => {
     expect(versions[0].IsDeleteMarker).toBe(true);
   });
 
+  it("deletes only the version If-Match names", async () => {
+    const key = fresh();
+    const v1 = (await put(key, "one")).headers.get("X-Version-Id")!;
+    const v2 = (await put(key, "two")).headers.get("X-Version-Id")!;
+    const remove = (version: string) => call(`/kv/${key}`, { method: "DELETE", headers: { "If-Match": version } });
+    const late = await remove(v1);
+    expect([late.status, late.headers.get("X-Version-Id")]).toEqual([412, v2]);
+    expect(await (await call(`/kv/${key}`)).text()).toBe("two");
+    expect((await remove(`"${v2}"`)).status).toBe(204);
+    expect((await call(`/kv/${key}`)).status).toBe(404);
+    // Nothing is there now, so no version matches; without If-Match a delete still answers the same twice.
+    expect((await remove(v2)).status).toBe(412);
+    expect((await call(`/kv/${key}`, { method: "DELETE" })).status).toBe(204);
+  });
+
+  it("of a save and a delete that both name the same version, one goes through", async () => {
+    for (let i = 0; i < 10; i++) {
+      const key = fresh();
+      const v = (await put(key, "one")).headers.get("X-Version-Id")!;
+      const [saved, gone] = await Promise.all([put(key, "two", { "If-Match": v }), call(`/kv/${key}`, { method: "DELETE", headers: { "If-Match": v } })]);
+      expect([saved.status === 200, gone.status === 204].filter(Boolean)).toHaveLength(1);
+      expect((await call(`/kv/${key}`)).status).toBe(saved.status === 200 ? 200 : 404);
+    }
+  });
+
   it("prunes to MAX_VERSIONS (3 in tests) and removes the R2 blobs", async () => {
     const key = fresh();
     const first = (await put(key, "0")).headers.get("X-Version-Id")!;
