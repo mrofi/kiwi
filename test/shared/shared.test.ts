@@ -574,7 +574,7 @@ describe("the same answers as an object per key", () => {
       };
       if (what < 4) await both((s, k) => s.put(k, text(body), opts) as Promise<unknown>);
       else if (what < 5) await both((s, k) => s.incr(k, 3, { ...opts, ifNoneMatch: undefined }) as Promise<unknown>);
-      else if (what < 6) await both((s, k) => s.delete(k) as Promise<unknown>);
+      else if (what < 6) await both((s, k) => s.delete(k, body.endsWith("7") ? { ifMatch: "0".repeat(28) } : {}) as Promise<unknown>);
       else if (what < 7) await both((s, k) => s.trim(k, 2, rnd(1) === 0 && step % 2 === 0) as Promise<unknown>);
       else if (what < 8) await both((s) => s.versionLimit(null) as Promise<unknown>);
       else await both((s, k) => s.get(k) as Promise<unknown>);

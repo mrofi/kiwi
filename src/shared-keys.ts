@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { type KiwiEnv, sharedTables } from "./config";
 import {
   type Accounts, type Change, countedBytes, type Entry, type EntryMeta, type IncrResult, type KeyIndex, type KeyState, KeyStore,
-  type ObjectVersion, type PutOptions, type PutResult, type RekeyResult, type Row, type StoredAs, type TrimResult, type VersionLimit, wakeFor,
+  type DeleteOptions, type DeleteResult, type ObjectVersion, type PutOptions, type PutResult, type RekeyResult, type Row, type StoredAs, type TrimResult, type VersionLimit, wakeFor,
 } from "./key-store";
 import { splitKey } from "./storage";
 import type { UsageObject } from "./usage";
@@ -760,7 +760,7 @@ export class SharedKeys extends DurableObject<KiwiEnv> {
   async versionLimit(key: string, maxVersions?: number | null): Promise<VersionLimit> {
     return this.use(key, (s) => s.versionLimit(maxVersions));
   }
-  async delete(key: string, opts?: { maxVersions?: number | null }): Promise<boolean> {
+  async delete(key: string, opts?: DeleteOptions): Promise<DeleteResult> {
     return this.use(key, (s) => s.delete(key, opts));
   }
   async trim(key: string, maxVersions: number | null, dryRun?: boolean): Promise<TrimResult> {

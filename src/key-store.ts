@@ -130,6 +130,17 @@ export type PutResult =
   /** The namespace's storage limit would be exceeded. */
   | { ok: false; reason: "quota"; used: number; limit: number };
 
+export interface DeleteOptions {
+  /** Delete only if the current live version has this id. */
+  ifMatch?: string;
+  /** The owner's version ceiling (see VersionLimit); null or absent = MAX_VERSIONS. */
+  maxVersions?: number | null;
+}
+/** `deleted` is false when there was nothing to delete. */
+export type DeleteResult =
+  | { ok: true; deleted: boolean }
+  | { ok: false; reason: "precondition"; current: EntryMeta | null };
+
 /** What incr() gives back: the new number and its version, or why it wrote nothing. */
 export type IncrResult =
   | { ok: true; entry: EntryMeta; value: number }
@@ -413,7 +424,7 @@ export class KeyStore {
     return stored;
   }
 
-  private precondition(opts: PutOptions): PutResult | null {
+  private precondition(opts: Pick<PutOptions, "ifMatch" | "ifNoneMatch">): Extract<PutResult, { reason: "precondition" }> | null {
     const current = this.live();
     if (opts.ifNoneMatch && current) return { ok: false, reason: "precondition", current: toMeta(current) };
     if (opts.ifMatch !== undefined && current?.version_id !== opts.ifMatch) {
@@ -673,12 +684,14 @@ export class KeyStore {
    * version id. Unless DELETED_KEY_RETENTION_DAYS is "never", an alarm then
    * purges the key for good once the retention period has passed.
    */
-  async delete(key: string, opts: { maxVersions?: number | null } = {}): Promise<boolean> {
+  async delete(key: string, opts: DeleteOptions = {}): Promise<DeleteResult> {
     return this.serialize(async () => {
-      if (!this.live()) return false;
+      const refused = this.precondition({ ifMatch: opts.ifMatch });
+      if (refused) return refused;
+      if (!this.live()) return { ok: true, deleted: false };
       await this.markDeleted(key, Date.now());
       this.deferred.push(() => this.prune(key, this.versionLimit(opts.maxVersions).applied));
-      return true;
+      return { ok: true, deleted: true };
     });
   }
 

@@ -64,8 +64,8 @@ namespace](#shared-tables) instead, which costs less.
 - **Counters.** `POST /kv/{key}/incr` adds to a whole number and answers
   with the new value, without losing a count under concurrent calls. See
   [Counters](#counters).
-- **Compare-and-swap.** `If-Match: <versionId>` updates the key only if
-  that version is still current. `If-None-Match: *` creates the key only
+- **Compare-and-swap.** `If-Match: <versionId>` updates or deletes the key
+  only if that version is still current. `If-None-Match: *` creates the key only
   if it does not exist. Either one fails with `412` when its condition
   isn't met.
 - **Conditional GET.** A `GET` with `If-None-Match: "<versionId>"` returns
@@ -111,7 +111,7 @@ namespace](#shared-tables) instead, which costs less.
 | `HEAD` | `/kv/{key}` | Get the latest version's headers only |
 | `POST` | `/kv/{key}/incr` | Add the whole number in the body (default `1`, may be negative) and answer with the new value. Accepts `If-Match`, `Kiwi-Max-Versions`, and `Kiwi-Expires-In` or `Kiwi-Expires-At` ([counters](#counters)) |
 | `GET` | `/kv/{key}/versions` | Version history, newest first. `Kiwi-Max-Versions` says how many the key keeps |
-| `DELETE` | `/kv/{key}` | Delete. Leaves a delete marker; history stays |
+| `DELETE` | `/kv/{key}` | Delete. Leaves a delete marker; history stays. Accepts `If-Match` |
 | `GET` | `/kv?prefix=&cursor=&limit=` | List live keys: `{ keys: [{Key, Size, LastModified, VersionID}], cursor }` |
 | `GET` | `/usage` | API key callers: `{ owner, used, limit }` in bytes. `404` for other callers |
 | `POST` | `/admin/rekey?mode=&profile=&cursor=` | Re-key stored versions (`ADMIN_TOKEN`); see [Rotating the master key](#rotating-the-master-key) |
@@ -298,7 +298,8 @@ The owner then uses the key like `AUTH_TOKEN`:
   storage, and an owner gets the space back. Unlike a `DELETE`, nothing is
   kept for `DELETED_KEY_RETENTION_DAYS`, so short-lived values don't pile up.
 - **Locks.** `PUT` with `If-None-Match: *` and `Kiwi-Expires-In: 30` takes a
-  lock that frees itself if its holder dies.
+  lock that frees itself if its holder dies. `DELETE` with `If-Match` and the
+  lock's version gives it back only while it is still yours.
 - **Cost.** An expiring write stores one more small row and sets an alarm;
   writing the same `Kiwi-Expires-At` again stores nothing more. Each expiry
   runs the alarm once (one Durable Object request) to remove the key. A key
