@@ -12,7 +12,8 @@
     "test": "vitest run",
     "test:s3": "bash scripts/test-s3.sh",
     "drill": "vitest run --project drill --reporter=default",
-    "rekey": "node scripts/rekey.mjs"
+    "rekey": "node scripts/rekey.mjs",
+    "move-keys": "node scripts/move-keys.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.11.3",

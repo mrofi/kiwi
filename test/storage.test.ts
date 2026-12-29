@@ -1,18 +1,17 @@
 import { env } from "cloudflare:workers";
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { KeyObject } from "../src/key-object";
-import { rawBlob } from "./helpers";
+import { blobStore } from "../src/storage";
+import { ageDelete, inObjectOf, ownStub, rawBlob, runAlarm, settle, shared, stubFor } from "./helpers";
 
 let n = 0;
 const fresh = () => `st-${Date.now()}-${n++}`;
-const stubFor = (key: string) => env.KEYS.getByName(key) as DurableObjectStub<KeyObject>;
 const bytes = (s: string) => new TextEncoder().encode(s).buffer;
-const DAY = 24 * 60 * 60 * 1000;
 
 /** Rows written by SQL statements during fn, counted from SQLite's own cursor metrics. */
 async function rowsWritten(key: string, fn: (inst: KeyObject) => Promise<unknown>): Promise<number> {
-  return runInDurableObject<KeyObject, number>(stubFor(key), async (inst: any, state) => {
+  return runInDurableObject<KeyObject, number>(ownStub(key), async (inst: any, state) => {
     const exec = state.storage.sql.exec.bind(state.storage.sql);
     let w = 0;
     inst.sql = {
@@ -39,13 +38,8 @@ async function rowsWritten(key: string, fn: (inst: KeyObject) => Promise<unknown
   });
 }
 
-/** Pretends the latest delete happened `days` ago. */
-const ageDelete = (key: string, days: number) =>
-  runInDurableObject(stubFor(key), (_i, state) => {
-    state.storage.sql.exec("UPDATE versions SET updated_at = updated_at - ? WHERE deleted = 1", days * DAY);
-  });
-
-describe("sqlite cost", () => {
+// What a shared table costs is in shared.test.ts.
+describe.skipIf(shared)("sqlite cost", () => {
   it("a write is one row, a write that prunes is two", async () => {
     const key = fresh();
     // The key's first write also creates its table and records its schema
@@ -61,7 +55,7 @@ describe("sqlite cost", () => {
     const key = fresh();
     expect(await stubFor(key).get(key)).toBeNull();
     expect(await stubFor(key).versions()).toEqual([]);
-    const size = await runInDurableObject(stubFor(key), (_i, s) => s.storage.sql.databaseSize);
+    const size = await runInDurableObject(ownStub(key), (_i, s) => s.storage.sql.databaseSize);
     expect(size).toBeLessThan(16384);
   });
 });
@@ -76,17 +70,16 @@ describe("cleanup of deleted keys", () => {
     await stub.delete(key);
 
     // Within retention the alarm leaves everything alone.
-    await runDurableObjectAlarm(stub);
+    await runAlarm(key);
     expect(new TextDecoder().decode((await stub.get(key, v1))!.value)).toBe("old");
 
     await ageDelete(key, 31);
-    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await runAlarm(key)).toBe(true);
 
     expect(await stub.versions()).toEqual([]);
     expect(await stub.get(key, v1)).toBeNull();
     expect(await rawBlob(`ver/${key}/${v1}`)).toBeNull();
-    const size = await runInDurableObject(stub, (_i, s) => s.storage.sql.databaseSize);
-    expect(size).toBeLessThan(16384);
+    if (!shared) expect(await runInDurableObject(ownStub(key), (_i, s) => s.storage.sql.databaseSize)).toBeLessThan(16384);
 
     // The key is usable again afterwards.
     const again = await stub.put(key, bytes("new"));
@@ -101,7 +94,7 @@ describe("cleanup of deleted keys", () => {
     await stub.delete(key);
     await ageDelete(key, 31);
     await stub.put(key, bytes("back"));
-    await runDurableObjectAlarm(stub);
+    await runAlarm(key);
     expect(new TextDecoder().decode((await stub.get(key))!.value)).toBe("back");
     expect((await stub.versions()).length).toBe(3);
   });
@@ -113,8 +106,8 @@ describe("housekeeping after the reply", () => {
    * The store object is shared, so the patch is removed after each test.
    */
   async function slowMarkers(key: string, gate: Promise<void>, log: string[]): Promise<() => Promise<void>> {
-    const patch = (inst: unknown, on: boolean) => {
-      const store = (inst as { markers: { putMarker: (m: unknown) => Promise<void> } }).markers as any;
+    const patch = (inst: { env: any }, on: boolean) => {
+      const store = blobStore(inst.env) as any;
       if (!on) return void delete store.putMarker;
       const original = store.putMarker.bind(store);
       store.putMarker = async (m: unknown) => {
@@ -124,8 +117,8 @@ describe("housekeeping after the reply", () => {
         log.push("marker done");
       };
     };
-    await runInDurableObject<KeyObject, void>(stubFor(key), (inst) => patch(inst, true));
-    return () => runInDurableObject<KeyObject, void>(stubFor(key), (inst) => patch(inst, false));
+    await inObjectOf(key, (inst) => patch(inst, true));
+    return () => inObjectOf(key, (inst) => patch(inst, false));
   }
 
   it("answers a write before its marker is updated", async () => {
@@ -139,7 +132,7 @@ describe("housekeeping after the reply", () => {
       // The value is readable before the marker exists.
       expect(new TextDecoder().decode((await stubFor(key).get(key))!.value)).toBe("v1");
       open();
-      await stubFor(key).settle();
+      await settle(key);
       expect(log).toEqual(["marker start", "replied", "marker done"]);
     } finally {
       open();
@@ -159,7 +152,7 @@ describe("housekeeping after the reply", () => {
       expect(log).toEqual(["marker start"]); // the second write is still queued
       open();
       await second;
-      await stubFor(key).settle();
+      await settle(key);
       // Marker updates never overlap: each finishes before the next begins.
       expect(log.filter((e) => e.startsWith("marker"))).toEqual(["marker start", "marker done", "marker start", "marker done"]);
       expect(log).toContain("second replied");
@@ -172,7 +165,6 @@ describe("housekeeping after the reply", () => {
 
 describe("listing keys that have versions (for rekey)", () => {
   it("pages through every key once, including deleted ones and odd names", async () => {
-    const { blobStore } = await import("../src/storage");
     const base = fresh();
     const keys = [`${base}.a b+c`, `${base}.x&y<z>`, `${base}.ünï`, `${base}.deleted`];
     for (const k of keys) await stubFor(k).put(k, bytes("v"));
@@ -192,7 +184,6 @@ describe("listing keys that have versions (for rekey)", () => {
   });
 
   it("lists the files under a prefix, a page at a time", async () => {
-    const { blobStore } = await import("../src/storage");
     const store = blobStore(env as any);
     const dir = `_test-files-${Date.now()}/`;
     const names = ["a/1", "a/2", "b/1", "c"];

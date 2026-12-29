@@ -18,13 +18,17 @@
       // Storage used per API key owner (see src/usage.ts).
       { "name": "USAGE", "class_name": "UsageObject" },
       // The API key registry (see src/apikeys.ts).
-      { "name": "API_KEYS", "class_name": "ApiKeys" }
+      { "name": "API_KEYS", "class_name": "ApiKeys" },
+      // One table per namespace instead of one per key, when SHARED_TABLES
+      // says so (see src/shared-keys.ts).
+      { "name": "SHARED", "class_name": "SharedKeys" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["KeyObject"] },
     { "tag": "v2", "new_sqlite_classes": ["UsageObject"] },
-    { "tag": "v3", "new_sqlite_classes": ["ApiKeys"] }
+    { "tag": "v3", "new_sqlite_classes": ["ApiKeys"] },
+    { "tag": "v4", "new_sqlite_classes": ["SharedKeys"] }
   ],
 
   "vars": {
@@ -50,7 +54,11 @@
     // Region where each key's Durable Object is created on first use:
     // wnam, enam, sam, weur, eeur, apac, apac-ne, apac-se, oc, afr, me.
     // Empty = near whoever uses the key first. Existing keys never move.
-    "LOCATION_HINT": ""
+    "LOCATION_HINT": "",
+    // "on" keeps the index of all of a namespace's keys in one table instead
+    // of a Durable Object per key: cheaper writes and storage. For a Kiwi that
+    // already has keys, start with "move". See "Shared tables" in the README.
+    "SHARED_TABLES": "off"
 
     // Regions (optional). A new key is homed in the first matching route's
     // profile (key prefix and/or sender country/continent), else "default";

@@ -1,5 +1,7 @@
 /** Runtime settings, parsed from wrangler vars and secrets. */
-export type KiwiEnv = Omit<Env, "BUCKET"> & {
+export type KiwiEnv = Omit<Env, "BUCKET" | "SHARED" | "SHARED_TABLES"> & {
+  /** One shared table per namespace; only needed when SHARED_TABLES is set. */
+  SHARED?: DurableObjectNamespace<import("./shared-keys").SharedKeys>;
   /** R2 binding; only needed when STORAGE_BACKEND is r2 (the default). */
   BUCKET?: R2Bucket;
   /** "r2" (default) or "s3" for any S3-compatible service. */
@@ -43,6 +45,10 @@ export type KiwiEnv = Omit<Env, "BUCKET"> & {
   STORAGE_PROFILES?: unknown;
   /** JSON (array or string): rules that pick a new key's profile. */
   STORAGE_ROUTES?: unknown;
+  /** Optional var: where keys' indexes are kept; see sharedTables. */
+  SHARED_TABLES?: string;
+  /** Optional var, for tests: ms a shared table holds back a storage total at most (default 5000). */
+  SHARED_SETTLE_MS?: string;
 };
 
 /**
@@ -99,6 +105,25 @@ export function locationHint(raw: unknown): DurableObjectLocationHint | undefine
 function int(raw: unknown, fallback: number): number {
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+/**
+ * Where a key's index (its versions and settings) is kept:
+ * - "off" (default): in a Durable Object and table of its own.
+ * - "move": in one table for the whole namespace. A key still in its own
+ *   object is brought over when it is next used, or by POST /admin/move.
+ * - "on": the same, without looking for keys to bring over. Right for a new
+ *   Kiwi, and for one whose keys have all moved.
+ * - "back": in objects of their own again, bringing keys back the same way.
+ */
+export type SharedTables = "off" | "move" | "on" | "back";
+
+export function sharedTables(env: Pick<KiwiEnv, "SHARED_TABLES" | "SHARED">): SharedTables {
+  const v = String(env.SHARED_TABLES ?? "").trim().toLowerCase() || "off";
+  // Not a warning: with the wrong table, every key would look deleted.
+  if (v !== "off" && v !== "move" && v !== "on" && v !== "back") throw new Error(`unknown SHARED_TABLES "${v}": expected off, move, on or back`);
+  if (v !== "off" && !env.SHARED) throw new Error(`SHARED_TABLES is "${v}", but the Durable Object binding SHARED is missing`);
+  return v;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;

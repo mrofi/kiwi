@@ -1,13 +1,11 @@
 import { env, exports } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import type { KiwiEnv } from "../../src/config";
 import { decrypt, encrypt, importDek, importKey } from "../../src/crypto";
 import { dekAad, keyring, newDek, unwrapDek, WRAPPED_SIZE, wrapDek, wrappedKeyId } from "../../src/envelope";
-import type { KeyObject } from "../../src/key-object";
 import { blobStore, versionPath } from "../../src/storage";
 import { encryptStream, streamCipherSize } from "../../src/stream-crypto";
-import { rawBlob, settle } from "../helpers";
+import { addVersions, rawBlob, settle, storedVersions as rows, stubFor } from "../helpers";
 
 const kenv = env as unknown as KiwiEnv;
 const KEY_A = kenv.ENCRYPTION_KEY!; // the project's configured key
@@ -17,7 +15,6 @@ const admin = { Authorization: "Bearer admin-token" };
 const call = (path: string, init?: RequestInit) => exports.default.fetch(`http://kiwi${path}`, init);
 let n = 0;
 const fresh = (base = "env") => `${base}-${Date.now()}-${n++}`;
-const stubFor = (key: string) => kenv.KEYS.getByName(key) as DurableObjectStub<KeyObject>;
 const bytesOf = (n: number, seed = 1) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff);
 
 /** Switches the configured keys for the rest of a test. */
@@ -27,11 +24,6 @@ function useKeys(current: string, previous = "") {
 }
 afterEach(() => useKeys(KEY_A));
 
-type RowInfo = { version_id: string; enc: string; dek: ArrayBuffer | null; blob_gen: number };
-const rows = (key: string) =>
-  runInDurableObject<KeyObject, RowInfo[]>(stubFor(key), (_i, s) =>
-    s.storage.sql.exec<RowInfo>("SELECT version_id, enc, dek, blob_gen FROM versions WHERE deleted = 0 ORDER BY seq").toArray(),
-  );
 const put = async (key: string, body: BodyInit) => {
   const res = await call(`/kv/${key}`, { method: "PUT", body, headers: auth });
   expect(res.status).toBe(200);
@@ -171,17 +163,12 @@ describe("reencrypt", () => {
     const ct = await new Response(new Blob([legacyLarge]).stream().pipeThrough(await encryptStream(KEY_A, legacyLarge.byteLength))).arrayBuffer();
     await store.putBlob(versionPath(key, vs.stream), ct);
     await store.putBlob(versionPath(key, vs.plain), plain.buffer);
-    await runInDurableObject(stubFor(key), (_i, s) => {
-      const ins = (v: string, size: number, enc: string) =>
-        s.storage.sql.exec(
-          "INSERT INTO versions (version_id, etag, size, updated_at, enc) VALUES (?, 'e', ?, ?, ?)",
-          v, size, Date.now(), enc,
-        );
-      ins(vs.gcm, legacySmall.byteLength, "gcm");
-      ins(vs.stream, legacyLarge.byteLength, "gcm-stream");
-      ins(vs.plain, plain.byteLength, "plain");
-      ins(vs.bigGcm, legacyBigGcm.byteLength, "gcm");
-    });
+    await addVersions(key, [
+      { id: vs.gcm, size: legacySmall.byteLength, enc: "gcm" },
+      { id: vs.stream, size: legacyLarge.byteLength, enc: "gcm-stream" },
+      { id: vs.plain, size: plain.byteLength, enc: "plain" },
+      { id: vs.bigGcm, size: legacyBigGcm.byteLength, enc: "gcm" },
+    ]);
     return { vs, legacySmall, legacyLarge, plain, legacyBigGcm };
   }
 

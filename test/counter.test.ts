@@ -1,14 +1,7 @@
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { env, exports } from "cloudflare:workers";
-import type { KiwiEnv } from "../src/config";
-import type { KeyObject } from "../src/key-object";
+import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { expireNow, runAlarm } from "./helpers";
 
-const keyStub = (key: string) => (env as unknown as KiwiEnv).KEYS.getByName(key) as DurableObjectStub<KeyObject>;
-const expireNow = (key: string) =>
-  runInDurableObject(keyStub(key), (_i, s) => {
-    s.storage.kv.put("expires", Date.now() - 1000);
-  });
 let n = 0;
 const fresh = (base = "count") => `${base}-${Date.now()}-${n++}`;
 const call = (path: string, init?: RequestInit) => exports.default.fetch(`http://kiwi${path}`, init);
@@ -140,7 +133,7 @@ describe("counters", () => {
     expect(res.headers.get("Kiwi-Expires-At")).toBeNull();
     expect(await (await call(`/kv/${key}`)).text()).toBe("1");
     // The pending alarm no longer removes the new count.
-    await runDurableObjectAlarm(keyStub(key));
+    await runAlarm(key);
     expect(await (await call(`/kv/${key}`)).text()).toBe("1");
   });
 });

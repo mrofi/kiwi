@@ -44,6 +44,9 @@ Every request for a key is routed to that key's Durable Object, so:
 - **Peer cache warming is not needed.** Cloudflare routes requests to the
   object, so the Go version's `/internal/*` endpoints are not needed either.
 
+With many keys, their indexes can share [one table per
+namespace](#shared-tables) instead, which costs less.
+
 ## Features
 
 - **Versioned writes.** Each `PUT` creates a new version. `DELETE` leaves a
@@ -112,6 +115,7 @@ Every request for a key is routed to that key's Durable Object, so:
 | `GET` | `/kv?prefix=&cursor=&limit=` | List live keys: `{ keys: [{Key, Size, LastModified, VersionID}], cursor }` |
 | `GET` | `/usage` | API key callers: `{ owner, used, limit }` in bytes. `404` for other callers |
 | `POST` | `/admin/rekey?mode=&profile=&cursor=` | Re-key stored versions (`ADMIN_TOKEN`); see [Rotating the master key](#rotating-the-master-key) |
+| `POST` | `/admin/move?profile=&cursor=` | Move keys into shared tables, or back (`ADMIN_TOKEN`); see [Shared tables](#shared-tables) |
 | | `/admin/keys`, `/admin/owners` | Manage API keys, storage limits and version ceilings (`ADMIN_TOKEN`); see [API keys](#api-keys) |
 | `GET` | `/healthz` | Liveness |
 | `GET` | `/readyz` | Readiness: `200` if the storage backend is reachable, `503` if not |
@@ -140,6 +144,7 @@ curl -H "$AUTH"        'https://kiwi.example.workers.dev/kv?prefix=user_1.'
 | `VERSION_OVERHEAD_BYTES` | var | `0` | Bytes each stored version counts toward its owner's [storage limit](#storage-limits) on top of its value, for the row, blob and listing entry every version costs. Delete markers count nothing. At most 1 MiB. Set it before owners store data: changing it later leaves existing counts off by the difference |
 | `DELETED_KEY_RETENTION_DAYS` | var | `30` | Days a deleted key keeps its history before it is purged. `never` keeps it forever |
 | `LOCATION_HINT` | var | *(empty)* | Region where a key's Durable Object is created on first use: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. Empty means near the first request. Unknown values are logged and ignored |
+| `SHARED_TABLES` | var | `off` | Where the index of a key is kept: `off`, in a Durable Object of its own; `on`, in one table for its whole namespace; `move` and `back`, on the way from one to the other. See [Shared tables](#shared-tables) |
 | `AUTH_TOKEN` | secret | *(unset)* | Bearer token for the shared namespace on `/kv` routes. If neither it nor `ADMIN_TOKEN` is set, `/kv` answers `503` |
 | `ALLOW_ANONYMOUS` | var | `false` | `true` serves `/kv` without a token when `AUTH_TOKEN` is unset. Only for private networks or throwaway use |
 | `ENCRYPTION_KEY` | secret | *(unset)* | Master key: base64-encoded 32 bytes (`openssl rand -base64 32`). Turns on encryption for new writes |
@@ -604,6 +609,77 @@ The behaviour to know about:
   charges for data transferred out to the internet, Cloudflare included.
   Only reads that miss the Durable Object's memory cache transfer data.
 
+## Shared tables
+
+By default every key has a Durable Object, and a small SQLite database, of
+its own. That is simple and spreads load well, but each database takes at
+least 12 KB, and creating it is most of what a new key costs. With
+`SHARED_TABLES` set to `on`, all of a namespace's keys (one API key owner's,
+or the shared namespace's) are in one table, one row a key.
+
+Nothing changes for clients: the same routes and answers, versions, expiry,
+counters, `If-Match`, limits and encryption. The bytes stay in the bucket
+under the same names. Kiwi's tests run both ways.
+
+| Per million, Cloudflare's rates past the included amounts | Object per key | Shared table |
+|---|---|---|
+| `PUT` of a new key, in steady traffic | $5.45: 5 rows, 3 requests | $2.30: 2 rows, 2 requests |
+| `PUT` of a new key, more than a second after the last write | $5.45 | $3.45: 3 rows, 3 requests |
+| `PUT` of an existing key, in steady traffic | $2.45, or $4.60 when it drops an old version | $1.30 |
+| `GET` | $0.15 | $0.15 |
+| Storage, per million keys and month | $2.46 (12 KB a key) | $0.03 to $0.06 (160 to 290 bytes a key and version) |
+
+The figures are for keys of an API key owner, counted with SQLite's own row
+counters. The Worker's own request ($0.30 per million) and the bucket come on
+top, the same for both. Without an owner no storage is counted, which takes
+off a row and two requests per `PUT` with an object per key, and one request
+in steady traffic with a shared table.
+
+What to know before turning it on:
+
+- **A namespace shares one object's throughput**, roughly 1k requests per
+  second, and its 10 GB of SQLite. That is for the index only: tens of
+  millions of keys. A namespace that needs more is better off with an object
+  per key.
+- **A namespace lives in one place**: where its first request came from, or
+  the `LOCATION_HINT` region. Versions still go to the bucket their
+  [route](#regions) names.
+- **Storage is counted in batches when writes come fast**, less than a second
+  apart. An owner's `used` can then be up to 5 seconds behind. The limit holds
+  all the same, because bytes not counted yet stay reserved. If Cloudflare
+  stops the object in those seconds, the writes since the last total go
+  uncounted.
+- **A namespace that is written to without a pause keeps its object awake**:
+  at most 324,000 GB-s a month, about $4 past the 400,000 GB-s the paid plan
+  includes, spread over the 2.6 million writes or more that takes. Writes
+  further apart are counted one by one instead, so the object can sleep.
+- **Expired keys are removed up to 10 seconds late.** Reads never return
+  them, but `GET /kv` can still list one until then.
+
+### Turning it on
+
+A new Kiwi can start with `"SHARED_TABLES": "on"`. One that has keys moves
+them first:
+
+1. Deploy with `"SHARED_TABLES": "move"`, to all traffic at once rather than
+   gradually. Each key moves when it is next used, with its history, settings
+   and expiry. A request for a key that isn't there costs one more Durable
+   Object request meanwhile.
+2. Move the rest:
+
+   ```bash
+   KIWI_URL=https://kiwi.example.workers.dev KIWI_ADMIN_TOKEN=… pnpm move-keys
+   ```
+
+   It calls `POST /admin/move` for every page of keys. Name every profile
+   after the command if you use [regions](#regions).
+3. Once it ends without errors, deploy with `"SHARED_TABLES": "on"`.
+
+**Never go straight from `off` to `on`, or back, on a Kiwi with keys:** it
+would look in the wrong place, and every key would seem to be gone. Nothing is
+lost, and `move` or `back` finds them again. To undo a move, do the same steps
+with `"back"`, then `"off"`.
+
 ## Cost
 
 Estimates against Cloudflare's published prices as of December 2026 (the
@@ -627,7 +703,7 @@ included 10M), so it's left out here.
 | Delete | $5.00 | $0.15 (R2 deletes are free) | $0.15 |
 | List page | $5.00 | $4.50 | $0 (one call to the S3 provider) |
 | Storage per GB-month | $0.50 (1 GB free) | $0.0185 (10 GB free), multiplied by the versions kept | provider's price |
-| Per key | — | about 8 KB of SQLite (5 GB free, then $0.20/GB-month) | same |
+| Per key | — | about 12 KB of SQLite (5 GB free, then $0.20/GB-month), or 160 to 290 bytes in a [shared table](#shared-tables) | same |
 
 ### Monthly estimates
 
@@ -636,8 +712,8 @@ included 10M), so it's left out here.
 | Small | 300K | 3M | 1 GB | 100K | **$5.00** | $5.34 | $5.34 |
 | Medium | 1M | 10M | 1 GB | 100K | **$5.30** | $11.30 | $6.80 |
 | Read-heavy | 1M | 100M | 1 GB | 100K | $77.30 | $51.80 | **$47.30** |
-| Write-heavy | 10M | 20M | 10 GB | 1M | $65.50 | $101.38 | **$15.88** |
-| Large | 10M | 100M | 100 GB | 1M | $174.50 | $139.04 | **$51.88** |
+| Write-heavy | 10M | 20M | 10 GB | 1M | $65.50 | $102.31 | **$16.81** |
+| Large | 10M | 100M | 100 GB | 1M | $174.50 | $139.97 | **$52.81** |
 
 Assumptions:
 
@@ -662,7 +738,7 @@ How to read these:
   $0.15, and the memory cache keeps most reads off storage.
 - **Write-heavy and large workloads favour Kiwi + S3.** Its Cloudflare
   side costs only $0.15 per million writes plus SQLite rows, and the 1M
-  keys add only about $0.53/month of SQLite storage. Add your provider's
+  keys add only about $1.46/month of SQLite storage. Add your provider's
   bill to the figures above.
 - **The comparison isn't feature for feature.** KV keeps only the latest
   value, reads can be up to about 60 seconds stale, and it accepts at most
@@ -726,7 +802,7 @@ downloads a month, `MAX_VERSIONS=3` (so Kiwi stores up to 300 GB):
 |---|---|---|---|
 | Reads | 100,000 | 100,000 (Workers requests) | 100,000 (Workers requests) |
 | Writes | **1,000** | about 16,600 (R2's 1M writes a month ÷ 2 per `PUT`) | about 50,000–100,000 (SQLite's 100,000 rows a day) |
-| Storage | 1 GB | 10 GB in R2, plus about 600,000 keys in SQLite | about 600,000 keys in SQLite, plus the provider's storage |
+| Storage | 1 GB | 10 GB in R2, plus about 400,000 keys in SQLite | about 400,000 keys in SQLite, plus the provider's storage |
 
 Each Kiwi request counts against both the Workers and the Durable Object
 limit of 100,000 a day. Sources:
@@ -819,7 +895,8 @@ restore and reopen. `pnpm drill` runs those steps on made-up data.
   exchange, every read is strongly consistent and there is no stale
   window.
 - **Per-key throughput.** One Durable Object handles roughly 1k requests
-  per second. Spread hot traffic across several keys rather than one.
+  per second. Spread hot traffic across several keys rather than one. With
+  [shared tables](#shared-tables), that is the limit of a whole namespace.
 - **Listing can briefly lag a write.** The write is committed once the
   Durable Object's SQLite row exists, and Kiwi replies then. The marker
   that listing reads, and pruning of old versions, are done just after the
@@ -836,9 +913,9 @@ restore and reopen. `pnpm drill` runs those steps on made-up data.
   counters: a write is 1 row written, and 2 when it also prunes an old
   version. A key's first write costs 4 rows, because it also creates the
   table and records its schema version. A delete is about 3 rows: the
-  marker, the key name and the alarm. A key takes about 8 KB of SQLite
+  marker, the key name and the alarm. A key takes about 12 KB of SQLite
   storage, and a read of a missing key writes nothing. The free plan's 100,000 rows written a day allows
-  about 50,000 writes a day, and its 5 GB holds about 600,000 keys.
+  about 50,000 writes a day, and its 5 GB holds about 400,000 keys.
   Purging deleted keys returns their space.
 - **Changing `ENCRYPTION_KEY` without rotating** makes existing versions
   unreadable until the old key is back, as `ENCRYPTION_KEYS_PREVIOUS` or as
