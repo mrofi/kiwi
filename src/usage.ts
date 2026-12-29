@@ -37,6 +37,16 @@ export class UsageObject extends DurableObject<KiwiEnv> {
     this.reserved = Math.max(0, this.reserved - bytes);
   }
 
+  /**
+   * Many writes at once, from a shared table: ends reservations of `released`
+   * bytes and changes what is stored by `added` (negative when more was
+   * removed). One row however many writes it covers.
+   */
+  settle(added: number, released: number): void {
+    this.reserved = Math.max(0, this.reserved - released);
+    if (added !== 0) this.ctx.storage.kv.put("used", Math.max(0, this.used + added));
+  }
+
   /** Versions removed (pruned, or purged after deletion). */
   credit(bytes: number): void {
     if (bytes > 0) this.ctx.storage.kv.put("used", Math.max(0, this.used - bytes));

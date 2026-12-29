@@ -2,8 +2,7 @@ import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearKeyCache } from "../src/apikeys";
 import type { KiwiEnv } from "../src/config";
-import type { KeyObject } from "../src/key-object";
-import { settle } from "./helpers";
+import { settle, stubFor } from "./helpers";
 
 // MAX_VERSIONS is 3 in tests.
 const kenv = env as unknown as KiwiEnv;
@@ -13,7 +12,6 @@ const call = (path: string, init?: RequestInit) => exports.default.fetch(`http:/
 const as = (token: string) => ({ Authorization: `Bearer ${token}` });
 const put = (token: string, key: string, body: BodyInit, keep?: string) =>
   call(`/kv/${key}`, { method: "PUT", body, headers: { ...as(token), ...(keep === undefined ? {} : { "Kiwi-Max-Versions": keep }) } });
-const keyStub = (full: string) => kenv.KEYS.getByName(full) as DurableObjectStub<KeyObject>;
 const admin = (path: string, method = "GET", body?: unknown) =>
   call(`/admin${path}`, { method, headers: as("admin"), body: body === undefined ? undefined : JSON.stringify(body) });
 
@@ -154,4 +152,4 @@ describe("owner version ceilings", () => {
   });
 });
 
-const runKeep = async (owner: string, key: string) => (await keyStub(`${owner}/${key}`).versionLimit(null)).setting;
+const runKeep = async (owner: string, key: string) => (await stubFor(`${owner}/${key}`).versionLimit(null)).setting;

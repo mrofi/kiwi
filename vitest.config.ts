@@ -16,6 +16,9 @@ const regions = {
   ],
 };
 
+// Storage totals sent at once, so a test can read them back.
+const sharedOn = { SHARED_TABLES: "on", SHARED_SETTLE_MS: "0" };
+
 export default defineConfig({
   test: {
     projects: [
@@ -87,6 +90,32 @@ export default defineConfig({
       {
         plugins: [worker({ MAX_VERSIONS: "3", ALLOW_ANONYMOUS: "true", ...regions }, ["BUCKET", "BUCKET_ID"])],
         test: { name: "default", include: ["test/*.test.ts"] },
+      },
+      // The same tests with every key's index in shared tables (SHARED_TABLES).
+      {
+        plugins: [worker({ MAX_VERSIONS: "3", ALLOW_ANONYMOUS: "true", ...sharedOn, ...regions }, ["BUCKET", "BUCKET_ID"])],
+        test: { name: "shared", include: ["test/*.test.ts"], exclude: ["test/schema.test.ts"] },
+      },
+      {
+        plugins: [worker({ MAX_VERSIONS: "3", ADMIN_TOKEN: "admin", VERSION_OVERHEAD_BYTES: "100", ...sharedOn })],
+        test: { name: "shared-overhead", include: ["test/overhead/*.test.ts"] },
+      },
+      {
+        plugins: [
+          worker({
+            AUTH_TOKEN: "test-token",
+            ADMIN_TOKEN: "admin-token",
+            ENCRYPTION_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            LOCATION_HINT: "apac",
+            ...sharedOn,
+          }),
+        ],
+        test: { name: "shared-secure", include: ["test/secure/*.test.ts"] },
+      },
+      {
+        // Shared tables themselves, and moving keys in and out of them.
+        plugins: [worker({ MAX_VERSIONS: "3", ADMIN_TOKEN: "admin", SHARED_TABLES: "on" })],
+        test: { name: "shared-tables", include: ["test/shared/*.test.ts"] },
       },
       {
         // Storage counted with a fixed cost per version.

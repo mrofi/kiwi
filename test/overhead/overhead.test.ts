@@ -1,10 +1,8 @@
 import { env, exports } from "cloudflare:workers";
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { clearKeyCache } from "../../src/apikeys";
 import type { KiwiEnv } from "../../src/config";
-import type { KeyObject } from "../../src/key-object";
-import { settle } from "../helpers";
+import { ageDelete, runAlarm, settle } from "../helpers";
 
 // This project runs with VERSION_OVERHEAD_BYTES = 100 and MAX_VERSIONS = 3.
 const OVERHEAD = 100;
@@ -16,7 +14,6 @@ const as = (token: string) => ({ Authorization: `Bearer ${token}` });
 const put = (token: string, key: string, body: BodyInit) => call(`/kv/${key}`, { method: "PUT", body, headers: as(token) });
 const admin = (path: string, method = "GET", body?: unknown) =>
   call(`/admin${path}`, { method, headers: as("admin"), body: body === undefined ? undefined : JSON.stringify(body) });
-const keyStub = (full: string) => kenv.KEYS.getByName(full) as DurableObjectStub<KeyObject>;
 
 beforeEach(() => clearKeyCache());
 
@@ -59,10 +56,8 @@ describe("VERSION_OVERHEAD_BYTES", () => {
     await call(`/kv/${key}`, { method: "DELETE", headers: as(alice.token) });
     await settle(`${alice.owner}/${key}`);
     const full = `${alice.owner}/${key}`;
-    await runInDurableObject(keyStub(full), (_i, s) => {
-      s.storage.sql.exec("UPDATE versions SET updated_at = updated_at - ? WHERE deleted = 1", 31 * 864e5);
-    });
-    expect(await runDurableObjectAlarm(keyStub(full))).toBe(true);
+    await ageDelete(full, 31);
+    expect(await runAlarm(full)).toBe(true);
     expect(await used(alice.token)).toBe(0);
   });
 });

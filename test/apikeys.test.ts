@@ -1,10 +1,9 @@
 import { env, exports } from "cloudflare:workers";
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addressGroup, ApiKeys, clearKeyCache } from "../src/apikeys";
 import type { KiwiEnv } from "../src/config";
-import type { KeyObject } from "../src/key-object";
-import { rawBlob, settle } from "./helpers";
+import { ageDelete, rawBlob, runAlarm, settle, storedVersions } from "./helpers";
 
 const kenv = env as unknown as KiwiEnv;
 let n = 0;
@@ -12,7 +11,6 @@ const fresh = (base = "ak") => `${base}-${Date.now()}-${n++}`;
 const call = (path: string, init?: RequestInit) => exports.default.fetch(`http://kiwi${path}`, init);
 const as = (token: string) => ({ Authorization: `Bearer ${token}` });
 const put = (token: string, key: string, body: BodyInit) => call(`/kv/${key}`, { method: "PUT", body, headers: as(token) });
-const keyStub = (full: string) => kenv.KEYS.getByName(full) as DurableObjectStub<KeyObject>;
 const admin = (path: string, method = "GET", body?: unknown) =>
   call(`/admin${path}`, { method, headers: as("admin"), body: body === undefined ? undefined : JSON.stringify(body) });
 
@@ -82,10 +80,8 @@ describe("admin key registry", () => {
     expect(await (await admin(`/owners/${alice.owner}`, "DELETE")).text()).toMatch(/4 bytes stored/); // still in retention
 
     const full = `${alice.owner}/${key}`;
-    await runInDurableObject(keyStub(full), (_i, s) => {
-      s.storage.sql.exec("UPDATE versions SET updated_at = updated_at - ?", 31 * 864e5);
-    });
-    await runDurableObjectAlarm(keyStub(full));
+    await ageDelete(full, 31);
+    await runAlarm(full);
     expect((await admin(`/owners/${alice.owner}`, "DELETE")).status).toBe(204);
     expect((await admin(`/owners/${alice.owner}`)).status).toBe(404);
     expect((await admin(`/owners/${alice.owner}`, "DELETE")).status).toBe(404);
@@ -111,10 +107,8 @@ describe("admin key registry", () => {
     await call(`/kv/${key}`, { method: "DELETE", headers: as(again.secret) });
     await admin(`/keys/${again.id}`, "DELETE");
     const full = `${alice.owner}/${key}`;
-    await runInDurableObject(keyStub(full), (_i, s) => {
-      s.storage.sql.exec("UPDATE versions SET updated_at = updated_at - ?", 31 * 864e5);
-    });
-    await runDurableObjectAlarm(keyStub(full));
+    await ageDelete(full, 31);
+    await runAlarm(full);
     expect((await admin(`/owners/${alice.owner}`, "DELETE")).status).toBe(204);
   });
 
@@ -273,10 +267,8 @@ describe("storage limits", () => {
     await call(`/kv/${key}`, { method: "DELETE", headers: as(alice.token) });
     expect((await usage(alice.token)).used).toBe(700); // still restorable during retention
     const full = `${alice.owner}/${key}`;
-    await runInDurableObject(keyStub(full), (_i, s) => {
-      s.storage.sql.exec("UPDATE versions SET updated_at = updated_at - ? WHERE deleted = 1", 31 * 864e5);
-    });
-    expect(await runDurableObjectAlarm(keyStub(full))).toBe(true);
+    await ageDelete(full, 31);
+    expect(await runAlarm(full)).toBe(true);
     expect((await usage(alice.token)).used).toBe(0);
   });
 
@@ -314,8 +306,7 @@ describe("rekey covers owner namespaces", () => {
         cursor = page.cursor ?? "";
       } while (cursor);
       expect(errors).toEqual([]);
-      const enc = await runInDurableObject(keyStub(full), (_i, s) => s.storage.sql.exec<{ enc: string }>("SELECT enc FROM versions").one().enc);
-      expect(enc).toBe("env-gcm");
+      expect((await storedVersions(full)).map((v) => v.enc)).toEqual(["env-gcm"]);
       expect(await (await call(`/kv/${key}`, { headers: as(alice.token) })).text()).toBe("plain before encryption");
     } finally {
       kenv.ENCRYPTION_KEY = "";

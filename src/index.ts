@@ -1,5 +1,6 @@
-import { type KiwiEnv, MAX_VERSIONS_CAP, settings } from "./config";
-import type { EntryMeta, KeyObject, RekeyResult, TrimResult } from "./key-object";
+import { type KiwiEnv, MAX_VERSIONS_CAP, settings, sharedTables } from "./config";
+import type { EntryMeta, RekeyResult, TrimResult } from "./key-object";
+import { keyApi } from "./key-api";
 import type { BlobStore } from "./storage";
 import { adminRegistry, clearKeyCache, createKey, isApiKey, lookupKey, ownerProblem, UNKNOWN_WINDOW_MS } from "./apikeys";
 import { encryptionOn, keyring } from "./envelope";
@@ -8,6 +9,7 @@ import { parseSize } from "./size";
 import { validateKey } from "./validate";
 
 export { KeyObject } from "./key-object";
+export { SharedKeys } from "./shared-keys";
 export { UsageObject } from "./usage";
 export { ApiKeys } from "./apikeys";
 
@@ -178,7 +180,7 @@ async function handleKey(
   const cf = req.cf as { country?: string; continent?: string } | undefined;
   const profile = routeFor(env, shortKey, { country: cf?.country, continent: cf?.continent });
   const hint = profileLocationHint(env, profile);
-  const stub = env.KEYS.getByName(key, hint ? { locationHint: hint } : undefined) as DurableObjectStub<KeyObject>;
+  const stub = keyApi(env, key, hint);
 
   if (sub === "versions") {
     if (req.method !== "GET") return text(405, "method not allowed", { Allow: "GET" });
@@ -522,8 +524,7 @@ async function handleRekey(req: Request, env: KiwiEnv, url: URL): Promise<Respon
     Array.from({ length: 4 }, async () => {
       for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
         try {
-          const stub = env.KEYS.getByName(key) as DurableObjectStub<KeyObject>;
-          const r = await stub.rekey(key, mode);
+          const r = await keyApi(env, key).rekey(key, mode);
           totals.versions += r.versions;
           totals.rewrapped += r.rewrapped;
           totals.reencrypted += r.reencrypted;
@@ -537,6 +538,42 @@ async function handleRekey(req: Request, env: KiwiEnv, url: URL): Promise<Respon
     }),
   );
   return Response.json({ mode, profile, keys: page.keys.length, ...totals, errors, cursor: page.cursor });
+}
+
+/**
+ * POST /admin/move?profile=default&cursor=…&limit=50
+ *
+ * Moves one page of the keys that have versions in a profile's bucket into
+ * the shared tables (SHARED_TABLES "move") or back out ("back"), rather than
+ * when each is next used. Returns totals and the cursor for the next page
+ * (null when done). Idempotent: keys already moved are only looked at.
+ */
+async function handleMove(req: Request, env: KiwiEnv, url: URL): Promise<Response> {
+  if (req.method !== "POST") return text(405, "method not allowed", { Allow: "POST" });
+  const mode = sharedTables(env);
+  if (mode !== "move" && mode !== "back") return text(409, `SHARED_TABLES is "${mode}": set it to "move" or "back" to move keys`);
+  const profile = url.searchParams.get("profile") ?? "default";
+  if (!profileNames(env).includes(profile)) return text(400, `unknown profile: ${profile}`);
+  const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 50, 1), 200);
+  const cursor = url.searchParams.get("cursor") || undefined;
+  if (cursor && !decodePos(cursor)) return text(400, "invalid cursor");
+
+  const page = await sweepPage(blobStore(env, profile), cursor, limit);
+  const errors: Array<{ key: string; error: string }> = [];
+  const queue = [...page.keys];
+  await Promise.all(
+    Array.from({ length: 8 }, async () => {
+      for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
+        try {
+          await keyApi(env, key).adopt(key);
+        } catch (err) {
+          console.error("kiwi: moving a key failed:", err);
+          errors.push({ key, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+    }),
+  );
+  return json({ to: mode === "move" ? "shared" : "own", profile, keys: page.keys.length, errors, cursor: page.cursor });
 }
 
 /**
@@ -586,7 +623,7 @@ async function handleTrim(req: Request, env: KiwiEnv, url: URL, rawOwner: string
     Array.from({ length: 4 }, async () => {
       for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
         try {
-          const r = await (env.KEYS.getByName(key) as DurableObjectStub<KeyObject>).trim(key, ceiling, dryRun);
+          const r = await keyApi(env, key).trim(key, ceiling, dryRun);
           totals.removed += r.removed;
           totals.bytes += r.bytes;
           if (r.removed > 0) totals.keysTrimmed++;
@@ -629,6 +666,7 @@ export default {
         try {
           // Every region must be reachable: a key homed in one that isn't would fail.
           await Promise.all(profileNames(env).map((p) => blobStore(env, p).ping()));
+          sharedTables(env); // a misspelled SHARED_TABLES would fail every request
           await keyring(env); // a malformed ENCRYPTION_KEY(S_PREVIOUS) would fail every encrypted write
           return new Response(null, { status: 200 });
         } catch (err) {
@@ -645,6 +683,7 @@ export default {
           return text(401, "unauthorized", { "WWW-Authenticate": 'Bearer realm="kiwi"' });
         }
         if (path === "/admin/rekey") return await handleRekey(req, env, url);
+        if (path === "/admin/move") return await handleMove(req, env, url);
         const trim = path.match(/^\/admin\/owners\/([^/]+)\/trim$/);
         if (trim) return await handleTrim(req, env, url, trim[1]);
         if (/^\/admin\/(keys|owners)(\/|$)/.test(path)) return await handleAdminKeys(req, env, url, path);

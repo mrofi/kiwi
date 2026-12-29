@@ -1,11 +1,9 @@
 import { exports } from "cloudflare:workers";
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import type { KiwiEnv } from "../src/config";
-import type { KeyObject } from "../src/key-object";
 import { profileLocationHint, routeFor } from "../src/storage";
-import { rawBlob, settle } from "./helpers";
+import { ageDelete, rawBlob, runAlarm, settle } from "./helpers";
 
 let n = 0;
 const fresh = (base = "rg") => `${base}-${Date.now()}-${n++}`;
@@ -55,18 +53,15 @@ describe("routing new keys to a storage profile", () => {
 
   it("prunes and purges from the key's own profile", async () => {
     const key = fresh();
-    const stub = env.KEYS.getByName(key) as DurableObjectStub<KeyObject>;
     const first = (await put(key, "0", { country: "ID" })).headers.get("X-Version-Id")!;
     for (let i = 1; i < 4; i++) await put(key, String(i));
-    await stub.settle();
+    await settle(key);
     expect(await rawBlob(`ver/${key}/${first}`, "id")).toBeNull(); // pruned (MAX_VERSIONS=3)
 
     const last = (await (await call(`/kv/${key}/versions`)).json()) as Array<{ VersionID: string }>;
     await call(`/kv/${key}`, { method: "DELETE" });
-    await runInDurableObject(stub, (_i, s) => {
-      s.storage.sql.exec("UPDATE versions SET updated_at = updated_at - ? WHERE deleted = 1", 31 * 864e5);
-    });
-    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await ageDelete(key, 31);
+    expect(await runAlarm(key)).toBe(true);
     for (const v of last) expect(await rawBlob(`ver/${key}/${v.VersionID}`, "id")).toBeNull();
 
     // Purged: a new first write picks its home afresh.
