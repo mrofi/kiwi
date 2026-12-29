@@ -34,9 +34,19 @@ const RECOUNT_KEYS = 100_000;
 const HOUR_MS = 3600_000;
 /** Between two alarms, so keys that expire one after another share them. Reads never return an expired value meanwhile. */
 const ALARM_GAP_MS = 10_000;
-/** Keys one alarm works through, and how many at a time. */
+/** Keys one alarm works through, and how many at a time once ALARM_ALONE storage calls went well. */
 const ALARM_KEYS = 200;
 const ALARM_LANES = 8;
+/**
+ * An alarm starts with one key at a time until it has made about this many
+ * storage calls. Cloudflare's free plan stops a run after 50: with several
+ * keys in progress by then, none of them might be finished, in every run.
+ */
+const ALARM_ALONE = 60;
+/** Failures one after another that end an alarm: the rest would most likely fail too. */
+const ALARM_FAILURES = 3;
+/** The next alarm, when one got nothing done and every key it leaves has failed before. */
+const ALARM_RETRY_MS = 60_000;
 
 /** The shared table that has a key. A namespace has one; split over several, the name would also say which. */
 export function sharedKeys(env: KiwiEnv, key: string, hint?: DurableObjectLocationHint): DurableObjectStub<SharedKeys> {
@@ -193,7 +203,7 @@ class SharedIndex implements KeyIndex {
     }
     if (c.patch) next.rows = next.rows.map((r) => (r.seq === c.patch!.seq ? { ...r, ...c.patch } : r));
     if (c.dropTo !== undefined) {
-      next.gone.push(...next.rows.filter((r) => r.seq <= c.dropTo! && !r.deleted));
+      if (!c.cleaned) next.gone.push(...next.rows.filter((r) => r.seq <= c.dropTo! && !r.deleted));
       next.rows = next.rows.filter((r) => r.seq > c.dropTo!);
     }
     if (c.keep !== undefined) next.keep = c.keep;
@@ -289,6 +299,13 @@ export class SharedKeys extends DurableObject<KiwiEnv> {
   /** When the alarm is set for; undefined: not looked up yet. */
   private armed: number | null | undefined;
   private notBefore = 0;
+  /**
+   * Keys whose clean-up failed with nothing done before it in that alarm (after
+   * something was, the platform's limit is the likelier cause), the longest ago
+   * first. An alarm takes them last and in that order, so no key keeps another
+   * from its turn.
+   */
+  private readonly failing = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: KiwiEnv) {
     super(ctx, env);
@@ -619,31 +636,53 @@ export class SharedKeys extends DurableObject<KiwiEnv> {
     if (at !== null) await this.wakeAt(at);
   }
 
+  /** Ends expired keys, and deleted ones whose retention is over. What it doesn't get to, the next alarm does. */
   async alarm(): Promise<void> {
     this.armed = null;
     this.notBefore = Date.now() + ALARM_GAP_MS;
     if (!this.table.made) return;
-    const due = this.table.sql.exec<{ key: string; wake: number }>("SELECT key, wake FROM keys WHERE wake <= ? ORDER BY wake LIMIT ?", Date.now(), ALARM_KEYS).toArray();
-    let failed = false;
-    await Promise.all(
-      Array.from({ length: ALARM_LANES }, async () => {
-        for (let d = due.shift(); d; d = due.shift()) {
-          const { key, wake } = d;
-          try {
-            await this.use(key, async (store, index) => {
-              await store.alarm(key);
-              // Nothing to do for it after all: written again, or kept forever.
-              if (index.wake === wake) await index.change(key, { wake: null });
-            }, { bring: false });
-          } catch (err) {
-            failed = true;
-            console.error("kiwi: ending an expired or deleted key failed (tried again later):", err);
-          }
+    const found = this.table.sql.exec<{ key: string; wake: number }>("SELECT key, wake FROM keys WHERE wake <= ? ORDER BY wake LIMIT ?", Date.now(), ALARM_KEYS).toArray();
+    const turn = [...this.failing];
+    const due = [
+      ...found.filter((d) => !this.failing.has(d.key)),
+      ...found.filter((d) => this.failing.has(d.key)).sort((a, b) => turn.indexOf(a.key) - turn.indexOf(b.key)),
+    ];
+    /** Storage calls made for keys that are done, about: one a version, one to find the marker and one to delete it. */
+    let calls = 0;
+    let inARow = 0;
+    let progress = false;
+    const lane = async (goOn: () => boolean) => {
+      while (goOn() && inARow < ALARM_FAILURES) {
+        const d = due.shift();
+        if (!d) return;
+        const { key, wake } = d;
+        let versions = 0;
+        let left = () => versions;
+        try {
+          await this.use(key, async (store, index) => {
+            versions = index.list().length;
+            left = () => index.list().length;
+            await store.alarm(key);
+            // Nothing to do for it after all: written again, or kept forever.
+            if (index.wake === wake) await index.change(key, { wake: null });
+          }, { bring: false });
+          calls += versions + 2;
+          inARow = 0;
+          progress = true;
+          this.failing.delete(key);
+        } catch (err) {
+          inARow++;
+          if (left() < versions) progress = true;
+          this.failing.delete(key);
+          if (!progress) this.failing.add(key);
+          console.error("kiwi: ending an expired or deleted key failed (goes on later):", err);
         }
-      }),
-    );
+      }
+    };
+    await lane(() => calls < ALARM_ALONE);
+    await Promise.all(Array.from({ length: ALARM_LANES }, () => lane(() => true)));
     await this.batch?.done;
-    if (failed) this.notBefore = Date.now() + 60_000;
+    if (inARow > 0 && !progress && due.every((d) => this.failing.has(d.key))) this.notBefore = Date.now() + ALARM_RETRY_MS;
     await this.arm();
   }
 

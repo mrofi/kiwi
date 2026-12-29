@@ -660,8 +660,10 @@ What to know before turning it on:
   an index on the names would write. Two names with the same hash are kept
   apart, at two more rows for the second one. The hash has 53 bits, so few
   tables under 100 million keys have such a pair.
-- **Expired keys are removed up to 10 seconds late.** Reads never return
-  them, but `GET /kv` can still list one until then.
+- **Expired keys are removed up to 10 seconds late**, or later when many end
+  at once. Reads never return them, but `GET /kv` can still list one until
+  then. On Cloudflare's free plan one run may make 50 storage calls, which is
+  about 16 keys of one version, or 4 of 10, every 10 seconds.
 
 ### Turning it on
 
