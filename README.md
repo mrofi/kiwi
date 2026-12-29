@@ -834,10 +834,10 @@ restore and reopen. `pnpm drill` runs those steps on made-up data.
   `src/schema.ts`.
 - **SQLite usage on the free plan.** Measured with SQLite's own row
   counters: a write is 1 row written, and 2 when it also prunes an old
-  version. A key's first write costs up to 3 rows, because it also creates
-  the table. A delete is about 3 rows: the marker, the key name and the
-  alarm. A key takes about 8 KB of SQLite storage, and a read of a missing
-  key writes nothing. The free plan's 100,000 rows written a day allows
+  version. A key's first write costs 4 rows, because it also creates the
+  table and records its schema version. A delete is about 3 rows: the
+  marker, the key name and the alarm. A key takes about 8 KB of SQLite
+  storage, and a read of a missing key writes nothing. The free plan's 100,000 rows written a day allows
   about 50,000 writes a day, and its 5 GB holds about 600,000 keys.
   Purging deleted keys returns their space.
 - **Changing `ENCRYPTION_KEY` without rotating** makes existing versions
