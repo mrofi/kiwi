@@ -469,6 +469,25 @@ describe("moving keys", () => {
     expect(await look()).toEqual(before);
   });
 
+  it("makes the table near the data when /admin/move is the first to use it, not near the caller", async () => {
+    mode("off");
+    const alice = await owner();
+    await alice.put("k", "v");
+    const real = kenv.SHARED!;
+    const hints: Array<[string, unknown]> = [];
+    kenv.SHARED = { getByName: (name: string, opts?: DurableObjectNamespaceGetDurableObjectOptions) => (hints.push([name, opts?.locationHint]), real.getByName(name, opts)) } as typeof real;
+    const settings = kenv as { LOCATION_HINT?: string };
+    settings.LOCATION_HINT = "apac-se";
+    try {
+      mode("move");
+      expect((await moveAll()).errors).toEqual([]);
+    } finally {
+      kenv.SHARED = real;
+      settings.LOCATION_HINT = "";
+    }
+    expect(hints.filter(([name]) => name === alice.name)).toEqual([[alice.name, "apac-se"]]);
+  });
+
   it("moves a key once when many requests ask for it at the same time", async () => {
     mode("off");
     const alice = await owner();
