@@ -12,8 +12,14 @@ const ROOT = "/";
 /** Keys kept in memory at most, and the bytes of their latest values. */
 const MAX_OPEN = 5_000;
 const MAX_HOT = 48 * 1024 * 1024;
-/** Between two storage totals sent to the namespace's counter; the first of a burst goes at once. */
+/** How long a storage total is held back at most while writes come fast, for one call and row to cover them all. */
 const SETTLE_MS = 5_000;
+/**
+ * Writes further apart than this are counted one by one. Waiting keeps this
+ * object awake, and a second of that (128 MB, billed as duration) already
+ * costs more than the call and the row it saves.
+ */
+const QUIET_MS = 1_000;
 /** Between two alarms, so keys that expire one after another share them. Reads never return an expired value meanwhile. */
 const ALARM_GAP_MS = 10_000;
 /** Keys one alarm works through, and how many at a time. */
@@ -279,34 +285,40 @@ export class SharedKeys extends DurableObject<KiwiEnv> {
   // ---- storage counting
 
   private pending = { added: 0, released: 0 };
-  private nextSettle = 0;
-  private settling = false;
+  /** The total being collected. quick: it goes at once, so a write can wait for it. */
+  private batch: { quick: boolean; done: Promise<void> } | null = null;
+  private lastChange = 0;
+  private lastSettle = 0;
 
   /**
-   * The namespace's storage counter, with commits sent together: the first at
-   * once, those of the next few seconds in one call and one row. Bytes not
-   * sent yet stay reserved there, so the limit holds all the same. If this
+   * The namespace's storage counter. A write on its own is counted at once,
+   * before its reply. Writes that come fast share one call and one row: bytes
+   * not sent yet stay reserved there, so the limit holds all the same. If this
    * object is stopped in between, those last few writes go uncounted.
    */
   private readonly accounts: Accounts = {
     reserve: (bytes, limit) => this.usage()!.reserve(bytes, limit) as ReturnType<Accounts["reserve"]>,
     commit: (bytes) => this.account(bytes, bytes),
     release: (bytes) => this.account(0, bytes),
-    credit: async (bytes) => {
-      this.pending.added -= bytes;
-      this.settleSoon();
-    },
+    // Not waited for: a write that drops an old version counts itself right after, in the same batch.
+    credit: async (bytes) => void this.account(-bytes, 0),
   };
 
   private usage(): DurableObjectStub<UsageObject> | null {
     return this.ns && this.env.USAGE ? (this.env.USAGE.getByName(this.ns) as DurableObjectStub<UsageObject>) : null;
   }
 
+  /** Adds to the total. Resolves when it is sent, if that is at once. */
   private async account(added: number, released: number): Promise<void> {
     this.pending.added += added;
     this.pending.released += released;
-    if (Date.now() >= this.nextSettle) await this.settleNow();
-    else this.settleSoon();
+    this.lastChange = Date.now();
+    if (!this.batch) {
+      const quick = this.lastChange - this.lastSettle >= Math.min(QUIET_MS, this.gap);
+      this.batch = { quick, done: this.collect(quick) };
+      this.ctx.waitUntil(this.batch.done);
+    }
+    if (this.batch.quick) await this.batch.done;
   }
 
   private get gap(): number {
@@ -314,18 +326,21 @@ export class SharedKeys extends DurableObject<KiwiEnv> {
     return Number.isFinite(n) && n >= 0 ? n : SETTLE_MS;
   }
 
-  private settleSoon(): void {
-    if (this.settling) return;
-    this.settling = true;
-    const wait = new Promise((done) => setTimeout(done, Math.max(0, this.nextSettle - Date.now())));
-    this.ctx.waitUntil(wait.then(() => ((this.settling = false), this.settleNow())));
+  /** Sends the total: at once (quick), or when writes pause, or after SETTLE_MS of them. */
+  private async collect(quick: boolean): Promise<void> {
+    const start = Date.now();
+    const due = () => (quick ? start : Math.min(start + this.gap, this.lastChange + Math.min(QUIET_MS, this.gap)));
+    do await new Promise((done) => setTimeout(done, Math.max(0, due() - Date.now())));
+    while (Date.now() < due());
+    this.batch = null;
+    await this.settleNow();
   }
 
   private async settleNow(): Promise<void> {
     const { added, released } = this.pending;
     if (added === 0 && released === 0) return;
     this.pending = { added: 0, released: 0 };
-    this.nextSettle = Date.now() + this.gap;
+    this.lastSettle = Date.now();
     try {
       await this.usage()?.settle(added, released);
     } catch (err) {
@@ -375,7 +390,7 @@ export class SharedKeys extends DurableObject<KiwiEnv> {
         }
       }),
     );
-    await this.settleNow();
+    await this.batch?.done;
     if (failed) this.notBefore = Date.now() + 60_000;
     await this.arm();
   }
@@ -460,7 +475,7 @@ export class SharedKeys extends DurableObject<KiwiEnv> {
   async trim(key: string, maxVersions: number | null, dryRun?: boolean): Promise<TrimResult> {
     return this.use(key, async (s) => {
       const result = await s.trim(key, maxVersions, dryRun);
-      if (Date.now() >= this.nextSettle) await this.settleNow();
+      if (this.batch?.quick) await this.batch.done;
       return result;
     });
   }

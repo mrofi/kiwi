@@ -113,6 +113,71 @@ describe("what a shared table writes", () => {
 });
 
 describe("storage counted in batches", () => {
+  /** Runs fn and gives back the calls to the counter: [added, released] each. */
+  async function sent(full: string, fn: () => Promise<unknown>): Promise<number[][]> {
+    const calls: number[][] = [];
+    await inTable(full, (inst) => {
+      const real = inst.usage;
+      inst.usage = () => ({
+        reserve: (...a: unknown[]) => real.call(inst).reserve(...a),
+        settle: (...a: number[]) => (calls.push(a), real.call(inst).settle(...a)),
+      });
+      inst.restoreUsage = () => (inst.usage = real);
+    });
+    await fn();
+    await inTable(full, (inst) => inst.restoreUsage());
+    return calls;
+  }
+  /** As if the last total was sent long enough ago. */
+  const later = (full: string) => inTable(full, (inst) => (inst.lastSettle = 0));
+
+  it("counts a write on its own at once, and never waits after it", async () => {
+    const alice = await owner();
+    const full = `${alice.name}/any`;
+    await alice.put("k", "1");
+    const calls = await sent(full, async () => {
+      for (const body of ["22", "333", "4444"]) {
+        await later(full);
+        await alice.put("k", body);
+        // Nothing left that would keep the object awake.
+        expect(await inTable(full, (inst) => [inst.batch, inst.pending])).toEqual([null, { added: 0, released: 0 }]);
+      }
+    });
+    // One call each, also for the last write, which drops the first version (MAX_VERSIONS is 3).
+    expect(calls).toEqual([[2, 2], [3, 3], [3, 4]]);
+    expect(await alice.used()).toBe(9);
+  });
+
+  it("counts a deleted key's versions soon after, in one call", async () => {
+    const alice = await owner();
+    const full = `${alice.name}/any`;
+    for (const body of ["1", "22", "333"]) await alice.put("k", body);
+    await settled(full);
+    expect(await alice.used()).toBe(6);
+    await later(full);
+    const calls = await sent(full, async () => {
+      expect((await alice.kv("k", { method: "DELETE" })).status).toBe(204);
+      await sharedStub(`${alice.name}/k`).settle(`${alice.name}/k`);
+      await inTable(full, (inst) => inst.batch?.done);
+    });
+    expect(calls).toEqual([[-1, 0]]);
+    expect(await alice.used()).toBe(5);
+  });
+
+  it("sends the total of a burst once writes pause, not after the full wait", async () => {
+    const alice = await owner();
+    const full = `${alice.name}/any`;
+    await alice.put("a", "1");
+    const start = Date.now();
+    const calls = await sent(full, async () => {
+      for (const k of ["b", "c", "d"]) await alice.put(k, "1");
+      await inTable(full, (inst) => inst.batch.done);
+    });
+    expect(calls).toEqual([[3, 3]]);
+    expect(Date.now() - start).toBeLessThan(3000); // a second's pause, not five
+    expect(await alice.used()).toBe(4);
+  });
+
   it("sends one total for many writes, and holds the limit before it is sent", async () => {
     const alice = await owner("1000");
     const full = `${alice.name}/any`;
@@ -148,7 +213,7 @@ describe("storage counted in batches", () => {
     const full = `${alice.name}/any`;
     await alice.put("a", "12345");
     await inTable(full, (inst) => {
-      inst.nextSettle = 0;
+      inst.lastSettle = 0;
       const real = inst.usage;
       inst.usage = () => ({ reserve: (...a: unknown[]) => real.call(inst).reserve(...a), settle: () => Promise.reject(new Error("counter unavailable")) });
       inst.restoreUsage = () => (inst.usage = real);

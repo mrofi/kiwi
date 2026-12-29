@@ -47,7 +47,7 @@ export type KiwiEnv = Omit<Env, "BUCKET" | "SHARED" | "SHARED_TABLES"> & {
   STORAGE_ROUTES?: unknown;
   /** Optional var: where keys' indexes are kept; see sharedTables. */
   SHARED_TABLES?: string;
-  /** Optional var, for tests: ms between storage totals sent by a shared table (default 5000). */
+  /** Optional var, for tests: ms a shared table holds back a storage total at most (default 5000). */
   SHARED_SETTLE_MS?: string;
 };
 

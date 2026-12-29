@@ -624,7 +624,7 @@ under the same names. Kiwi's tests run both ways.
 | Per million, Cloudflare's rates past the included amounts | Object per key | Shared table |
 |---|---|---|
 | `PUT` of a new key, in steady traffic | $5.45: 5 rows, 3 requests | $2.30: 2 rows, 2 requests |
-| `PUT` of a new key, on its own | $5.45 | $3.45: 3 rows, 3 requests |
+| `PUT` of a new key, more than a second after the last write | $5.45 | $3.45: 3 rows, 3 requests |
 | `PUT` of an existing key, in steady traffic | $2.45, or $4.60 when it drops an old version | $1.30 |
 | `GET` | $0.15 | $0.15 |
 | Storage, per million keys and month | $2.46 (12 KB a key) | $0.03 to $0.06 (160 to 290 bytes a key and version) |
@@ -644,14 +644,15 @@ What to know before turning it on:
 - **A namespace lives in one place**: where its first request came from, or
   the `LOCATION_HINT` region. Versions still go to the bucket their
   [route](#regions) names.
-- **Storage is counted in batches.** An owner's `used` can be up to 5 seconds
-  behind in a burst of writes. The limit holds all the same, because bytes
-  not counted yet stay reserved. If Cloudflare stops the object in those
-  seconds, the writes since the last total go uncounted.
-- **A namespace written to every few seconds keeps its object awake**, because
-  of those batches: at most 324,000 GB-s a month for one that never rests,
-  about $4 past the 400,000 GB-s the paid plan includes. It pays for itself from
-  one to two million writes a month.
+- **Storage is counted in batches when writes come fast**, less than a second
+  apart. An owner's `used` can then be up to 5 seconds behind. The limit holds
+  all the same, because bytes not counted yet stay reserved. If Cloudflare
+  stops the object in those seconds, the writes since the last total go
+  uncounted.
+- **A namespace that is written to without a pause keeps its object awake**:
+  at most 324,000 GB-s a month, about $4 past the 400,000 GB-s the paid plan
+  includes, spread over the 2.6 million writes or more that takes. Writes
+  further apart are counted one by one instead, so the object can sleep.
 - **Expired keys are removed up to 10 seconds late.** Reads never return
   them, but `GET /kv` can still list one until then.
 
