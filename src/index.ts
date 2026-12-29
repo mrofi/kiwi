@@ -6,6 +6,7 @@ import { adminRegistry, clearKeyCache, createKey, isApiKey, lookupKey, ownerProb
 import { encryptionOn, keyring } from "./envelope";
 import { blobStore, joinKey, nsDir, profileLocationHint, profileNames, routeFor, VERSION_PREFIX } from "./storage";
 import { parseSize } from "./size";
+import { usageOf } from "./usage";
 import { validateKey } from "./validate";
 
 export { KeyObject } from "./key-object";
@@ -376,11 +377,14 @@ async function sweepPage(store: BlobStore, cursor: string | undefined, limit: nu
 
 class BadCursor extends Error {}
 
+/** An owner's usage. Objects made by this call live near the data, not near the caller. */
+const ownerUsage = (env: KiwiEnv, owner: string) => usageOf(env, owner, { hint: profileLocationHint(env, routeFor(env, "", {})) });
+
 /** GET /usage: an API key owner's storage used and limit, in bytes. */
 async function handleUsage(req: Request, env: KiwiEnv, caller: Caller): Promise<Response> {
   if (req.method !== "GET") return text(405, "method not allowed", { Allow: "GET" });
   if (!caller.owner) return text(404, "usage is tracked for API keys only");
-  const { used } = await env.USAGE.getByName(caller.owner).usage();
+  const { used } = await ownerUsage(env, caller.owner);
   return json({ owner: caller.owner, used, limit: caller.limit });
 }
 
@@ -451,7 +455,7 @@ async function handleAdminKeys(req: Request, env: KiwiEnv, url: URL, path: strin
   if (kind === "owners" && id === undefined) {
     if (req.method !== "GET") return text(405, "method not allowed", { Allow: "GET" });
     const owners = await reg.listOwners();
-    const used = await Promise.all(owners.map((o) => env.USAGE.getByName(o.owner).usage()));
+    const used = await Promise.all(owners.map((o) => ownerUsage(env, o.owner)));
     return json({ owners: owners.map((o, i) => ({ ...o, used: used[i].used })) });
   }
   if (kind === "owners") {
@@ -460,12 +464,12 @@ async function handleAdminKeys(req: Request, env: KiwiEnv, url: URL, path: strin
     if (req.method === "GET") {
       const [o] = await reg.listOwners(id);
       if (!o) return text(404, "no such owner");
-      return json({ ...o, used: (await env.USAGE.getByName(o.owner).usage()).used });
+      return json({ ...o, used: (await ownerUsage(env, o.owner)).used });
     }
     if (req.method === "DELETE") {
       // Data first: an owner's bytes must not be orphaned under a name that
       // could later be given to someone else.
-      const { used, reserved } = await env.USAGE.getByName(id!).usage();
+      const { used, reserved } = await ownerUsage(env, id!);
       if (used > 0 || reserved > 0) {
         return text(409, `owner still has ${used} bytes stored (deleted keys count until purged after their retention period)`);
       }

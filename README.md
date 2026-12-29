@@ -272,9 +272,10 @@ The owner then uses the key like `AUTH_TOKEN`:
   they stand.
 - **Exact under concurrency.** Each owner's usage is kept in its own Durable
   Object (`USAGE`), and a write reserves its size before uploading, so
-  parallel uploads can't overshoot together.
+  parallel uploads can't overshoot together. With
+  [shared tables](#shared-tables) it is kept beside the owner's keys instead.
 - **Cost.** An owner's write also writes one row to their usage counter,
-  so it counts as 2 SQLite rows instead of 1.
+  so it counts as 2 SQLite rows instead of 1. With shared tables it doesn't.
 
 ### Expiring keys
 
@@ -623,17 +624,16 @@ under the same names. Kiwi's tests run both ways.
 
 | Per million, Cloudflare's rates past the included amounts | Object per key | Shared table |
 |---|---|---|
-| `PUT` of a new key, in steady traffic | $5.45: 5 rows, 3 requests | $2.30: 2 rows, 2 requests |
-| `PUT` of a new key, more than a second after the last write | $5.45 | $3.45: 3 rows, 3 requests |
-| `PUT` of an existing key, in steady traffic | $2.45, or $4.60 when it drops an old version | $1.30 |
+| `PUT` of a new key | $5.45: 5 rows, 3 requests | $1.17: 1 row, 1 request |
+| `PUT` of an existing key | $2.45, or $4.60 when it drops an old version | $1.17 |
 | `GET` | $0.15 | $0.15 |
 | Storage, per million keys and month | $2.46 (12 KB a key) | $0.03 to $0.06 (160 to 290 bytes a key and version) |
 
 The figures are for keys of an API key owner, counted with SQLite's own row
 counters. The Worker's own request ($0.30 per million) and the bucket come on
 top, the same for both. Without an owner no storage is counted, which takes
-off a row and two requests per `PUT` with an object per key, and one request
-in steady traffic with a shared table.
+off a row and two requests per `PUT` with an object per key, and $0.02 with a
+shared table.
 
 What to know before turning it on:
 
@@ -644,15 +644,22 @@ What to know before turning it on:
 - **A namespace lives in one place**: where its first request came from, or
   the `LOCATION_HINT` region. Versions still go to the bucket their
   [route](#regions) names.
-- **Storage is counted in batches when writes come fast**, less than a second
-  apart. An owner's `used` can then be up to 5 seconds behind. The limit holds
-  all the same, because bytes not counted yet stay reserved. If Cloudflare
-  stops the object in those seconds, the writes since the last total go
-  uncounted.
+- **An owner's storage total is kept in the table's object**, in memory, and
+  stored after every 50 changes or 64 KB: stored each time, it would be a
+  second row per write. When Cloudflare stops an idle object, the total
+  forgets what came since. `GET /usage` and the admin routes add up the rows
+  again then, so what they show is always right. The limit goes by the total
+  stored last, and Kiwi adds up the rows again within an hour of writes (in
+  tables of more than 100,000 keys, an hour for every 100,000, up to a day).
+  An owner who writes small values now and then can go over the limit by that
+  much.
 - **A namespace that is written to without a pause keeps its object awake**:
-  at most 324,000 GB-s a month, about $4 past the 400,000 GB-s the paid plan
-  includes, spread over the 2.6 million writes or more that takes. Writes
-  further apart are counted one by one instead, so the object can sleep.
+  at most 324,000 GB-s a month, which fits in the 400,000 GB-s the paid plan
+  includes for one such namespace and costs about $4 for each one more.
+- **Finding a key by a hash of its name** saves a row for every new key, which
+  an index on the names would write. Two names with the same hash are kept
+  apart, at two more rows for the second one. The hash has 53 bits, so few
+  tables under 100 million keys have such a pair.
 - **Expired keys are removed up to 10 seconds late.** Reads never return
   them, but `GET /kv` can still list one until then.
 
@@ -679,6 +686,10 @@ them first:
 would look in the wrong place, and every key would seem to be gone. Nothing is
 lost, and `move` or `back` finds them again. To undo a move, do the same steps
 with `"back"`, then `"off"`.
+
+**A shared table with an index on names**, as Kiwi first made them, is
+rewritten once, when its object next starts. A Kiwi from before that can't
+write to it any more, so going back to one takes `"back"`, then `"off"` first.
 
 ## Cost
 
