@@ -57,7 +57,7 @@ function parseMarker(path: string, dir: string): Marker | null {
 
 /**
  * Any S3-compatible service over its HTTP API, signed with SigV4: AWS S3,
- * DigitalOcean Spaces, MinIO, IDrive e2, Backblaze B2, Wasabi, R2's own S3 API…
+ * DigitalOcean Spaces, MinIO, Backblaze B2, Wasabi, R2's own S3 API…
  * Bodies are sent as UNSIGNED-PAYLOAD (over HTTPS), so large values cost no
  * CPU for hashing.
  */
