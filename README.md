@@ -14,10 +14,9 @@ can switch between them.
 > [!NOTE]
 > **Status: early.** CI runs the test suite in Cloudflare's local runtime
 > against simulated R2 and a real S3-compatible server (Versity Gateway).
-> Kiwi has run on Cloudflare with IDrive e2 storage, tested with values from
-> 1 KiB to 100 MiB, encrypted and not. It hasn't yet run on R2, AWS S3 or
-> other providers, or under sustained load. Try it on non-critical data
-> first.
+> Kiwi has run on Cloudflare with an S3-compatible storage service, tested
+> with values from 1 KiB to 100 MiB, encrypted and not. It hasn't yet run on
+> R2 or AWS S3, or under sustained load. Try it on non-critical data first.
 
 ## How it works
 
@@ -772,8 +771,8 @@ change:
   time it's busy, at 128 MB: seconds × 0.125 GB-s.
   - **Uploads** don't depend on the client's speed: Cloudflare's edge
     receives the whole request before the Worker runs. The object is busy
-    only while sending to storage. Measured with IDrive e2: about 0.2 s for
-    10 MiB and 5.4 s for 100 MiB (0.7 GB-s).
+    only while sending to storage. Measured with an S3-compatible service:
+    about 0.2 s for 10 MiB and 5.4 s for 100 MiB (0.7 GB-s).
   - **Downloads** last as long as the client takes to receive them.
 
   | Download | At 50 Mbps | At 10 Mbps |
