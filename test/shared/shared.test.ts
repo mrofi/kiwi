@@ -45,7 +45,7 @@ const rowIn = (full: string) =>
 /** Whether a key's own object stores anything. */
 const ownHas = (full: string) =>
   runInDurableObject(ownStub(full), (_i, s) => s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'versions'").toArray().length > 0);
-/** Every page of /admin/move. */
+/** Every page of /admin/move: all keys there are, those of the tests before too, so it can take a slow machine over 5 s. */
 async function moveAll() {
   let cursor = "";
   let keys = 0;
@@ -686,7 +686,7 @@ describe("moving keys", () => {
     // And there once more, over what is left in memory.
     mode("move");
     expect(await look()).toEqual(before);
-  });
+  }, 60_000);
 
   it("makes the table near the data when /admin/move is the first to use it, not near the caller", async () => {
     mode("off");
@@ -705,7 +705,7 @@ describe("moving keys", () => {
       settings.LOCATION_HINT = "";
     }
     expect(hints.filter(([name]) => name === alice.name)).toEqual([[alice.name, "apac-se"]]);
-  });
+  }, 60_000);
 
   it("moves a key once when many requests ask for it at the same time", async () => {
     mode("off");

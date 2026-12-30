@@ -73,7 +73,7 @@ namespace](#shared-tables) instead, which costs less.
   makes one storage list call per page.
 - **Swappable storage** (`STORAGE_BACKEND`). R2 through its binding (the
   default), or any S3-compatible service: AWS S3, DigitalOcean Spaces,
-  MinIO, IDrive e2, Backblaze B2, Wasabi, and others. See
+  MinIO, Backblaze B2, Wasabi, and others. See
   [Storage backends](#storage-backends).
 - **Regions** (`STORAGE_PROFILES`, `STORAGE_ROUTES`). A new key is homed
   in a region chosen by its prefix or the sender's country, for example
@@ -475,7 +475,6 @@ cost no CPU to hash.
 |---|---|---|
 | AWS S3 | *(leave empty)* | your bucket's region, e.g. `ap-southeast-1` |
 | DigitalOcean Spaces | `https://<region>.digitaloceanspaces.com` | `us-east-1` (Spaces accepts it for signing) |
-| IDrive e2 | the endpoint shown in the e2 console | the region shown with it |
 | MinIO | `http://<host>:9000` | `us-east-1` |
 | Backblaze B2 | `https://s3.<region>.backblazeb2.com` | e.g. `us-west-004` |
 | R2 through its S3 API | `https://<account_id>.r2.cloudflarestorage.com` | `auto` |
@@ -487,9 +486,8 @@ How the S3 backend differs from R2:
   Each write puts the new marker, lists that key's markers, and deletes the
   old ones.
 - **One write is more storage operations.** On S3 a `PUT` is 2 PUTs, 1
-  LIST and 1 DELETE; on R2 it is 2 PUTs. That's free on IDrive e2, which
-  doesn't charge for operations, and costs fractions of a cent per
-  thousand writes on AWS.
+  LIST and 1 DELETE; on R2 it is 2 PUTs. Some providers don't charge for
+  operations; on AWS it costs fractions of a cent per thousand writes.
 - **Listing order differs slightly.** When one key is a prefix of another
   and the next character sorts below `/` (for example `.` or `-`), the
   longer key is listed first: `user_1.notes` comes before `user_1`. Paging
@@ -701,8 +699,7 @@ Workers Paid plan, $5/month minimum). They compare three setups:
 - **Workers KV** — Cloudflare's own key-value store, accessed from a Worker.
 - **Kiwi + R2** — the default setup.
 - **Kiwi + S3** — Cloudflare's side only. The S3 provider's own charges
-  vary too much to include. On IDrive e2, for example, operations are free
-  and storage is a flat monthly fee.
+  vary too much to include. Some don't charge for operations at all.
 
 ### Price per million operations
 
@@ -789,7 +786,7 @@ change:
   store large files.
 - **Egress depends on the storage backend.** R2 doesn't charge for data
   sent out. S3 providers usually do: AWS bills data transfer to the
-  internet, Cloudflare included, per GB. IDrive e2 is free up to 3× the
+  internet, Cloudflare included, per GB. Backblaze B2 is free up to 3× the
   data stored, then $0.01/GB.
 
 Example: 10,000 files of 10 MB (100 GB live), 100K uploads and 1M
@@ -805,7 +802,7 @@ downloads a month, `MAX_VERSIONS=3` (so Kiwi stores up to 300 GB):
 - **Kiwi + R2:** the bill is mostly R2 storage ($5.37) and, for slow
   clients, Durable Object duration ($8.75).
 - **Kiwi + S3:** the 10 TB of downloads a month is the provider's biggest
-  line. On IDrive e2 it's about $91 of egress after the free 900 GB; on
+  line. On Backblaze B2 it's about $91 of egress after the free 900 GB; on
   AWS it's higher. For large files that are read often, R2's free egress
   makes Kiwi + R2 the cheapest choice.
 
